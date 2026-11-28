@@ -9,14 +9,21 @@ masking failures behind unrelated static AQI reports.
 """
 
 import json
+import logging
+import random
 import re
 import threading
+import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Dict, Any, List, Optional, Tuple
 import httpx
 
 from config import Config
 from providers import get_city_telemetry, load_demo_cities
 from forecast_engine import get_history_and_forecast
+
+logger = logging.getLogger(__name__)
 
 
 SYSTEM_INSTRUCTION = """You are AeroPulse AI, an intelligent, friendly, accurate, and naturally conversational AI assistant with specialized urban air-quality and environmental intelligence.
@@ -529,6 +536,36 @@ def get_gemini_runtime_status() -> Dict[str, Any]:
     }
 
 
+def _extract_retry_after_seconds(exc: Exception) -> Optional[float]:
+    """Extract numeric Retry-After seconds from HTTP response headers or exception text."""
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None)
+    if headers:
+        raw_hdr = headers.get("retry-after") or headers.get("Retry-After")
+        if raw_hdr:
+            val_str = str(raw_hdr).strip()
+            try:
+                return max(0.5, float(val_str))
+            except ValueError:
+                try:
+                    dt = parsedate_to_datetime(val_str)
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    delta = (dt - datetime.now(timezone.utc)).total_seconds()
+                    if delta > 0:
+                        return max(0.5, delta)
+                except Exception:
+                    pass
+    msg = str(exc)
+    m = re.search(r"retry\s+(?:in|after)\s+([0-9]+(?:\.[0-9]+)?)\s*s", msg, re.IGNORECASE)
+    if m:
+        try:
+            return max(0.5, float(m.group(1)))
+        except ValueError:
+            pass
+    return None
+
+
 def _extract_retry_after(msg: str) -> Optional[str]:
     m = re.search(r"retry\s+in\s+([0-9hms.\s]+)", msg, re.IGNORECASE)
     if not m:
@@ -545,6 +582,18 @@ def _extract_retry_after(msg: str) -> Optional[str]:
     if sec:
         return f"{max(1, round(float(sec.group(1))))}s"
     return raw[:24]
+
+
+def _extract_error_status_code(exc: Exception) -> Optional[int]:
+    for attr in ("code", "status_code"):
+        val = getattr(exc, attr, None)
+        if isinstance(val, int) and not isinstance(val, bool) and 100 <= val <= 599:
+            return val
+    resp = getattr(exc, "response", None)
+    resp_code = getattr(resp, "status_code", None)
+    if isinstance(resp_code, int) and not isinstance(resp_code, bool) and 100 <= resp_code <= 599:
+        return resp_code
+    return None
 
 
 def _classify_gemini_error(exc: Exception) -> Tuple[int, str, str, bool]:
@@ -578,7 +627,7 @@ def _classify_gemini_error_details(exc: Exception) -> Dict[str, Any]:
 
     msg = str(exc)
     msg_lower = msg.lower()
-    status_code = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    status_code = _extract_error_status_code(exc)
 
     if isinstance(exc, (httpx.TimeoutException, TimeoutError)) or "timeout" in msg_lower or "timed out" in msg_lower:
         return {
@@ -593,6 +642,10 @@ def _classify_gemini_error_details(exc: Exception) -> Dict[str, Any]:
 
     if status_code == 429 or "429" in msg_lower or "rate limit" in msg_lower or "resource_exhausted" in msg_lower or "quota" in msg_lower:
         retry_after = _extract_retry_after(msg)
+        if not retry_after:
+            ra_secs = _extract_retry_after_seconds(exc)
+            if ra_secs is not None:
+                retry_after = f"{max(1, round(ra_secs))}s"
         is_daily_quota = any(
             tok in msg_lower
             for tok in ("free_tier", "free tier", "per day", "exceeded your current quota", "billing")
@@ -616,7 +669,29 @@ def _classify_gemini_error_details(exc: Exception) -> Dict[str, Any]:
             "quota_exhausted": is_daily_quota,
         }
 
-    if status_code in (401, 403) or "api_key" in msg_lower or "api key" in msg_lower or "unauthorized" in msg_lower or "permission_denied" in msg_lower:
+    if status_code == 401 or "api_key_invalid" in msg_lower or "api key not valid" in msg_lower or "unauthorized" in msg_lower or "unauthenticated" in msg_lower:
+        return {
+            "http_status": 502,
+            "error_code": "auth_error",
+            "message": "Gemini API authentication failed (HTTP 401). Please check GEMINI_API_KEY in the backend environment configuration.",
+            "retryable": False,
+            "runtime_status": "auth_error",
+            "retry_after": None,
+            "quota_exhausted": False,
+        }
+
+    if status_code == 403 or "permission_denied" in msg_lower or "forbidden" in msg_lower or "permission denied" in msg_lower:
+        return {
+            "http_status": 502,
+            "error_code": "permission_denied",
+            "message": "Gemini API access denied (HTTP 403). Verify API key permissions, billing, or regional availability.",
+            "retryable": False,
+            "runtime_status": "auth_error",
+            "retry_after": None,
+            "quota_exhausted": False,
+        }
+
+    if "api_key" in msg_lower or "api key" in msg_lower:
         return {
             "http_status": 502,
             "error_code": "auth_error",
@@ -627,13 +702,26 @@ def _classify_gemini_error_details(exc: Exception) -> Dict[str, Any]:
             "quota_exhausted": False,
         }
 
-    if _is_interactions_503_unavailable(exc):
+    if _is_transient_503_unavailable(exc):
+        ra_secs = _extract_retry_after_seconds(exc)
+        retry_after = f"{max(1, round(ra_secs))}s" if ra_secs is not None else _extract_retry_after(msg)
         return {
             "http_status": 503,
             "error_code": "service_unavailable",
             "message": f"Gemini service is temporarily unavailable or experiencing high demand (HTTP 503) for '{Config.GEMINI_MODEL or 'configured model'}'. Please retry shortly.",
             "retryable": True,
             "runtime_status": "service_unavailable",
+            "retry_after": retry_after,
+            "quota_exhausted": False,
+        }
+
+    if status_code == 500 or "internal server error" in msg_lower:
+        return {
+            "http_status": 502,
+            "error_code": "upstream_server_error",
+            "message": "Gemini encountered an upstream internal server error (HTTP 500). Please retry shortly.",
+            "retryable": True,
+            "runtime_status": "error",
             "retry_after": None,
             "quota_exhausted": False,
         }
@@ -688,28 +776,70 @@ def _create_genai_client(provider_info: Dict[str, Any]):
     raise ProviderConfigError("No active Gemini provider configured.")
 
 
-def _is_interactions_503_unavailable(exc: Exception) -> bool:
-    """Return True when the Interactions endpoint specifically reports HTTP 503 / high demand."""
-    status_code = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+def _is_transient_503_unavailable(exc: Exception) -> bool:
+    """Return True when the upstream specifically reports HTTP 503 / Service Unavailable / High Demand."""
+    status_code = _extract_error_status_code(exc)
     msg_lower = str(exc).lower()
     return (
         status_code == 503
         or "error code: 503" in msg_lower
         or "service_unavailable" in msg_lower
+        or "unavailable" in str(getattr(exc, "status", "") or "").lower()
         or "high demand" in msg_lower
     )
 
 
-def _call_gemini_generate_content(
+_VERIFIED_MODELS_LOCK = threading.Lock()
+_VERIFIED_GENERATE_MODELS: Dict[Tuple[str, str], bool] = {}
+
+
+def clear_verified_model_cache() -> None:
+    """Reset cached model verification entries (used in unit tests)."""
+    with _VERIFIED_MODELS_LOCK:
+        _VERIFIED_GENERATE_MODELS.clear()
+
+
+def _verify_model_supports_generate_content(
     client: Any,
+    model_name: str,
+    provider_info: Dict[str, Any],
+) -> None:
+    """
+    Verify via Google's models.get API that the configured model exists and supports generateContent.
+    Cached per (provider, model) after first successful check.
+    """
+    cache_key = (provider_info["provider"], model_name)
+    with _VERIFIED_MODELS_LOCK:
+        if _VERIFIED_GENERATE_MODELS.get(cache_key):
+            return
+
+    models_api = getattr(client, "models", None)
+    get_fn = getattr(models_api, "get", None)
+    if not callable(get_fn):
+        return
+
+    model_info = get_fn(model=model_name)
+    actions = getattr(model_info, "supported_actions", None)
+    if isinstance(actions, (list, tuple, set)):
+        normalized = {str(a) for a in actions}
+        if "generateContent" not in normalized:
+            raise ProviderConfigError(
+                f"Configured model '{model_name}' does not support generateContent (supported actions: {', '.join(sorted(normalized)) or 'none'}).",
+                error_code="model_unavailable",
+            )
+
+    with _VERIFIED_MODELS_LOCK:
+        _VERIFIED_GENERATE_MODELS[cache_key] = True
+
+
+def _build_generate_contents(
     prompt: str,
     history: List[Dict[str, str]],
     context_payload: Optional[Dict[str, Any]],
-) -> str:
-    """Fallback to google-genai `models.generate_content` when `/interactions` returns 503."""
+) -> List[Any]:
     from google.genai import types  # type: ignore
 
-    contents = []
+    contents: List[Any] = []
     for turn in history:
         role = "user" if turn["role"] == "user" else "model"
         contents.append(types.Content(role=role, parts=[types.Part.from_text(text=turn["content"])]))
@@ -723,20 +853,59 @@ def _call_gemini_generate_content(
     else:
         final_text = prompt
     contents.append(types.Content(role="user", parts=[types.Part.from_text(text=final_text)]))
+    return contents
+
+
+def _extract_generate_content_text(resp: Any) -> str:
+    text = getattr(resp, "text", None)
+    if isinstance(text, str) and text.strip():
+        return text.strip()
+
+    texts: List[str] = []
+    candidates = getattr(resp, "candidates", None)
+    if isinstance(candidates, list):
+        for cand in candidates:
+            content = getattr(cand, "content", None)
+            parts = getattr(content, "parts", None)
+            if isinstance(parts, list):
+                for part in parts:
+                    ptext = getattr(part, "text", None)
+                    if isinstance(ptext, str) and ptext.strip():
+                        texts.append(ptext.strip())
+    joined = "\n".join(texts).strip()
+    if not joined:
+        raise MalformedProviderResponseError("Gemini returned an empty or unreadable response.")
+    return joined
+
+
+def _call_gemini_generate_content(
+    client: Any,
+    prompt: str,
+    history: List[Dict[str, str]],
+    context_payload: Optional[Dict[str, Any]],
+    per_attempt_timeout: Optional[float] = None,
+) -> str:
+    """Invoke standard `models.generate_content` with system instructions, history, and timeout."""
+    from google.genai import types  # type: ignore
+
+    contents = _build_generate_contents(prompt, history, context_payload)
+    cfg_kwargs: Dict[str, Any] = {
+        "system_instruction": SYSTEM_INSTRUCTION,
+        "temperature": 0.65,
+        "max_output_tokens": 1024,
+    }
+    if per_attempt_timeout is not None and per_attempt_timeout > 0:
+        cfg_kwargs["http_options"] = types.HttpOptions(
+            timeout=int(per_attempt_timeout * 1000),
+            retry_options=types.HttpRetryOptions(attempts=1),
+        )
 
     resp = client.models.generate_content(
         model=Config.GEMINI_MODEL,
         contents=contents,
-        config=types.GenerateContentConfig(
-            system_instruction=SYSTEM_INSTRUCTION,
-            temperature=0.65,
-            max_output_tokens=1024,
-        ),
+        config=types.GenerateContentConfig(**cfg_kwargs),
     )
-    text = getattr(resp, "text", None)
-    if not isinstance(text, str) or not text.strip():
-        raise MalformedProviderResponseError("Gemini returned an empty or unreadable response.")
-    return text.strip()
+    return _extract_generate_content_text(resp)
 
 
 def _call_gemini(
@@ -749,48 +918,53 @@ def _call_gemini(
         raise ProviderConfigError("GEMINI_MODEL is empty. Configure a supported model identifier.", error_code="model_unavailable")
 
     client = _create_genai_client(provider_info)
-
-    steps: List[Dict[str, Any]] = []
-    for turn in history:
-        step_type = "user_input" if turn["role"] == "user" else "model_output"
-        steps.append({
-            "type": step_type,
-            "content": [{"type": "text", "text": turn["content"]}],
-        })
-
-    if context_payload is not None:
-        final_text = (
-            f"AeroPulse Environmental Context JSON (use strictly if answering an air-quality/weather/city question):\n"
-            f"{json.dumps(context_payload, ensure_ascii=False)}\n\n"
-            f"User Message: {prompt}"
-        )
-    else:
-        final_text = prompt
-
-    steps.append({
-        "type": "user_input",
-        "content": [{"type": "text", "text": final_text}],
-    })
-
     is_real_sdk_client = type(client).__module__.startswith("google.genai")
-    if is_real_sdk_client:
-        sdk_cfg = getattr(getattr(client, "interactions", None), "sdk_configuration", None)
-        if sdk_cfg is not None and hasattr(sdk_cfg, "retry_config"):
-            sdk_cfg.retry_config = None
+    per_attempt_timeout = min(20.0, max(5.0, Config.GEMINI_TIMEOUT_SECONDS))
+    total_budget = max(per_attempt_timeout, Config.GEMINI_TIMEOUT_SECONDS, 40.0)
+    deadline = time.monotonic() + total_budget
+    max_retries = max(0, min(3, Config.GEMINI_MAX_RETRIES))
 
     try:
-        interaction = client.interactions.create(
-            model=Config.GEMINI_MODEL,
-            input=steps,
-            system_instruction=SYSTEM_INSTRUCTION,
-            generation_config={"temperature": 0.65, "max_output_tokens": 1024},
-            timeout=min(12.0, Config.GEMINI_TIMEOUT_SECONDS) if is_real_sdk_client else Config.GEMINI_TIMEOUT_SECONDS,
-        )
-        return _extract_interaction_text(interaction)
-    except Exception as exc:
-        if is_real_sdk_client and (_is_interactions_503_unavailable(exc) or "timed out" in str(exc).lower() or "timeout" in str(exc).lower()):
-            return _call_gemini_generate_content(client, prompt, history, context_payload)
-        raise
+        last_exc: Optional[Exception] = None
+        for attempt in range(max_retries + 1):
+            try:
+                _verify_model_supports_generate_content(client, Config.GEMINI_MODEL, provider_info)
+                remaining = max(1.0, deadline - time.monotonic())
+                attempt_timeout = min(per_attempt_timeout, remaining) if is_real_sdk_client else None
+                return _call_gemini_generate_content(
+                    client,
+                    prompt,
+                    history,
+                    context_payload,
+                    per_attempt_timeout=attempt_timeout,
+                )
+            except Exception as exc:
+                last_exc = exc
+                status_code = _extract_error_status_code(exc)
+                logger.warning(
+                    "[AeroPulse Gemini] Request failed (model=%s, status=%s, err=%s, attempt=%d/%d)",
+                    Config.GEMINI_MODEL,
+                    status_code,
+                    type(exc).__name__,
+                    attempt + 1,
+                    max_retries + 1,
+                )
+                if _is_transient_503_unavailable(exc) and attempt < max_retries:
+                    ra_secs = _extract_retry_after_seconds(exc)
+                    delay = min(8.0, ra_secs) if ra_secs is not None else min(8.0, (1.2 * (2 ** attempt)) + random.uniform(0.0, 0.3))
+                    if time.monotonic() + delay >= deadline:
+                        raise
+                    time.sleep(delay)
+                    continue
+                raise
+        assert last_exc is not None
+        raise last_exc
+    finally:
+        if is_real_sdk_client and hasattr(client, "close"):
+            try:
+                client.close()
+            except Exception:
+                pass
 
 
 def generate_copilot_reply(

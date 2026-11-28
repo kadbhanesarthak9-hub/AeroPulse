@@ -18,8 +18,11 @@ from aqi_engine import compute_aqi_from_pollutants
 class AeroPulseBackendTestCase(unittest.TestCase):
     def setUp(self):
         import routes
+        import ai_copilot
         with routes._RATE_LIMIT_LOCK:
             routes._RATE_LIMIT_BUCKETS.clear()
+        ai_copilot.clear_verified_model_cache()
+        ai_copilot._set_gemini_runtime_state("unverified", False, None, None, False)
         self.app = create_app()
         self.client = self.app.test_client()
 
@@ -177,15 +180,22 @@ class AeroPulseBackendTestCase(unittest.TestCase):
 
         captured_calls = []
 
-        def fake_create(**kwargs):
+        def fake_generate(**kwargs):
             captured_calls.append(kwargs)
-            return SimpleNamespace(output_text="Mocked Gemini natural reply.")
+            return SimpleNamespace(text="Mocked Gemini natural reply.")
 
         fake_client = MagicMock()
-        fake_client.interactions.create.side_effect = fake_create
+        fake_client.models.get.return_value = SimpleNamespace(supported_actions=["generateContent", "countTokens"])
+        fake_client.models.generate_content.side_effect = fake_generate
 
         with patch.object(app_config.Config, "GEMINI_API_KEY", "test-secret-key-not-real"), \
              patch("google.genai.Client", return_value=fake_client):
+            # Before any successful Gemini call, /health must report gemini_verified=False
+            h_before = self.client.get("/health").get_json()["capabilities"]
+            self.assertTrue(h_before["gemini_configured"])
+            self.assertFalse(h_before["gemini_verified"])
+            self.assertEqual(h_before["gemini_status"], "unverified")
+
             # Greeting should NOT inject AQI telemetry JSON
             r1 = self.client.post("/api/assistant/chat", json={"prompt": "Hi, how are you?", "city": "pune"})
             self.assertEqual(r1.status_code, 200)
@@ -193,7 +203,12 @@ class AeroPulseBackendTestCase(unittest.TestCase):
             self.assertEqual(b1["mode"], "gemini")
             self.assertFalse(b1["context_injected"])
             self.assertEqual(b1["reply"], "Mocked Gemini natural reply.")
-            self.assertNotIn("Context JSON", captured_calls[0]["input"][-1]["content"][0]["text"])
+            self.assertNotIn("Context JSON", captured_calls[0]["contents"][-1].parts[0].text)
+
+            # After an actual successful call, /health reports gemini_verified=True
+            h_after = self.client.get("/health").get_json()["capabilities"]
+            self.assertTrue(h_after["gemini_verified"])
+            self.assertEqual(h_after["gemini_status"], "live")
 
             # General question should NOT inject AQI telemetry JSON
             r2 = self.client.post("/api/assistant/chat", json={"prompt": "Explain machine learning", "city": "pune"})
@@ -216,20 +231,22 @@ class AeroPulseBackendTestCase(unittest.TestCase):
             self.assertEqual(r3.status_code, 200)
             b3 = r3.get_json()
             self.assertTrue(b3["context_injected"])
-            steps = captured_calls[2]["input"]
-            self.assertEqual(len(steps), 3)
-            self.assertEqual(steps[0]["type"], "user_input")
-            self.assertEqual(steps[1]["type"], "model_output")
-            self.assertEqual(steps[2]["type"], "user_input")
-            self.assertIn("Mumbai", steps[2]["content"][0]["text"])
+            contents = captured_calls[2]["contents"]
+            self.assertEqual(len(contents), 3)
+            self.assertEqual(contents[0].role, "user")
+            self.assertEqual(contents[1].role, "model")
+            self.assertEqual(contents[2].role, "user")
+            self.assertIn("Mumbai", contents[2].parts[0].text)
 
     def test_copilot_gemini_error_states_not_masked(self):
+        from types import SimpleNamespace
         from unittest.mock import MagicMock, patch
         import httpx
         import config as app_config
 
         fake_client = MagicMock()
-        fake_client.interactions.create.side_effect = RuntimeError("429 RESOURCE_EXHAUSTED rate limit exceeded for key test-secret-xyz")
+        fake_client.models.get.return_value = SimpleNamespace(supported_actions=["generateContent"])
+        fake_client.models.generate_content.side_effect = RuntimeError("429 RESOURCE_EXHAUSTED rate limit exceeded for key test-secret-xyz")
 
         with patch.object(app_config.Config, "GEMINI_API_KEY", "test-secret-xyz"), \
              patch("google.genai.Client", return_value=fake_client):
@@ -241,7 +258,7 @@ class AeroPulseBackendTestCase(unittest.TestCase):
             self.assertNotIn("test-secret-xyz", body["error"])
             self.assertNotIn("AQI Summary", body["error"])
 
-        fake_client.interactions.create.side_effect = httpx.ReadTimeout("timed out")
+        fake_client.models.generate_content.side_effect = httpx.ReadTimeout("timed out")
         with patch.object(app_config.Config, "GEMINI_API_KEY", "test-secret-xyz"), \
              patch("google.genai.Client", return_value=fake_client):
             res = self.client.post("/api/assistant/chat", json={"message": "What is PM2.5?"})
@@ -255,12 +272,13 @@ class AeroPulseBackendTestCase(unittest.TestCase):
 
         captured = []
 
-        def fake_create(**kwargs):
+        def fake_generate(**kwargs):
             captured.append(kwargs)
-            return SimpleNamespace(output_text=f"Gemini reply #{len(captured)}")
+            return SimpleNamespace(text=f"Gemini reply #{len(captured)}")
 
         fake_client = MagicMock()
-        fake_client.interactions.create.side_effect = fake_create
+        fake_client.models.get.return_value = SimpleNamespace(supported_actions=["generateContent"])
+        fake_client.models.generate_content.side_effect = fake_generate
 
         general_prompts = [
             ("Hi, how are you?", "greeting"),
@@ -287,7 +305,7 @@ class AeroPulseBackendTestCase(unittest.TestCase):
                 self.assertEqual(body["mode"], "gemini")
                 self.assertEqual(body["intent"], expected_intent)
                 self.assertFalse(body["context_injected"])
-                self.assertNotIn("Context JSON", captured[-1]["input"][-1]["content"][0]["text"])
+                self.assertNotIn("Context JSON", captured[-1]["contents"][-1].parts[0].text)
 
             for text in env_prompts:
                 res = self.client.post("/api/assistant/chat", json={"message": text, "city": "Pune", "standard": "in"})
@@ -295,7 +313,7 @@ class AeroPulseBackendTestCase(unittest.TestCase):
                 body = res.get_json()
                 self.assertTrue(body["success"])
                 self.assertTrue(body["context_injected"])
-                self.assertIn("Pune", captured[-1]["input"][-1]["content"][0]["text"])
+                self.assertIn("Pune", captured[-1]["contents"][-1].parts[0].text)
 
             # Follow-up memory: "Why is it harmful?" after PM2.5 + "Explain that more simply." + "What about Mumbai?"
             f1 = self.client.post(
@@ -311,7 +329,7 @@ class AeroPulseBackendTestCase(unittest.TestCase):
             )
             self.assertEqual(f1.status_code, 200)
             self.assertTrue(f1.get_json()["context_injected"])
-            self.assertEqual(len(captured[-1]["input"]), 3)
+            self.assertEqual(len(captured[-1]["contents"]), 3)
 
             # Demo follow-up verification: "Why is it harmful?" and numeric "What does 100 mean?"
         with patch.object(app_config.Config, "GEMINI_API_KEY", ""):
@@ -365,8 +383,9 @@ class AeroPulseBackendTestCase(unittest.TestCase):
             self.assertFalse(r.get_json()["success"])
 
         fake_client = MagicMock()
-        # Invalid API key
-        fake_client.interactions.create.side_effect = RuntimeError("401 API_KEY_INVALID for key super-secret-key")
+        fake_client.models.get.return_value = SimpleNamespace(supported_actions=["generateContent"])
+        # Invalid API key (401)
+        fake_client.models.generate_content.side_effect = RuntimeError("401 API_KEY_INVALID for key super-secret-key")
         with patch.object(app_config.Config, "GEMINI_API_KEY", "super-secret-key"), \
              patch("google.genai.Client", return_value=fake_client):
             r = self.client.post("/api/assistant/chat", json={"message": "Hi"})
@@ -374,8 +393,29 @@ class AeroPulseBackendTestCase(unittest.TestCase):
             self.assertEqual(r.get_json()["error_code"], "auth_error")
             self.assertNotIn("super-secret-key", r.get_json()["error"])
 
-        # Unsupported model (never silently substituted)
-        fake_client.interactions.create.side_effect = RuntimeError("404 model 'bad-model-x' not found")
+        # Permission denied (403)
+        from google.genai import errors as genai_errors
+        fake_client.models.generate_content.side_effect = genai_errors.APIError(
+            403, {"error": {"message": "Permission denied", "status": "PERMISSION_DENIED"}}
+        )
+        with patch.object(app_config.Config, "GEMINI_API_KEY", "super-secret-key"), \
+             patch("google.genai.Client", return_value=fake_client):
+            r = self.client.post("/api/assistant/chat", json={"message": "Hi"})
+            self.assertEqual(r.status_code, 502)
+            self.assertEqual(r.get_json()["error_code"], "permission_denied")
+
+        # Internal server error (500)
+        fake_client.models.generate_content.side_effect = genai_errors.APIError(
+            500, {"error": {"message": "Internal error", "status": "INTERNAL"}}
+        )
+        with patch.object(app_config.Config, "GEMINI_API_KEY", "super-secret-key"), \
+             patch("google.genai.Client", return_value=fake_client):
+            r = self.client.post("/api/assistant/chat", json={"message": "Hi"})
+            self.assertEqual(r.status_code, 502)
+            self.assertEqual(r.get_json()["error_code"], "upstream_server_error")
+
+        # Unsupported model (404 / supported_actions check)
+        fake_client.models.generate_content.side_effect = RuntimeError("404 model 'bad-model-x' not found")
         with patch.object(app_config.Config, "GEMINI_API_KEY", "super-secret-key"), \
              patch.object(app_config.Config, "GEMINI_MODEL", "bad-model-x"), \
              patch("google.genai.Client", return_value=fake_client):
@@ -384,8 +424,44 @@ class AeroPulseBackendTestCase(unittest.TestCase):
             self.assertEqual(r.get_json()["error_code"], "model_unavailable")
             self.assertIn("bad-model-x", r.get_json()["error"])
 
+        # Model without generateContent in supported_actions
+        import ai_copilot
+        ai_copilot.clear_verified_model_cache()
+        embed_only_client = MagicMock()
+        embed_only_client.models.get.return_value = SimpleNamespace(supported_actions=["embedContent"])
+        with patch.object(app_config.Config, "GEMINI_API_KEY", "super-secret-key"), \
+             patch.object(app_config.Config, "GEMINI_MODEL", "gemini-embedding-2"), \
+             patch("google.genai.Client", return_value=embed_only_client):
+            r = self.client.post("/api/assistant/chat", json={"message": "Hi"})
+            self.assertEqual(r.status_code, 503)
+            self.assertEqual(r.get_json()["error_code"], "model_unavailable")
+            embed_only_client.models.generate_content.assert_not_called()
+
+        # Transient 503 retries with Retry-After then succeeds
+        ai_copilot.clear_verified_model_cache()
+        fake_resp_503 = MagicMock()
+        fake_resp_503.headers = {"Retry-After": "1"}
+        err_503 = genai_errors.APIError(
+            503,
+            {"error": {"message": "Service unavailable", "status": "UNAVAILABLE"}},
+            response=fake_resp_503,
+        )
+        retry_client = MagicMock()
+        retry_client.models.get.return_value = SimpleNamespace(supported_actions=["generateContent"])
+        retry_client.models.generate_content.side_effect = [
+            err_503,
+            SimpleNamespace(text="Recovered after 503 retry."),
+        ]
+        with patch.object(app_config.Config, "GEMINI_API_KEY", "super-secret-key"), \
+             patch("google.genai.Client", return_value=retry_client), \
+             patch("ai_copilot.time.sleep") as mock_sleep:
+            r = self.client.post("/api/assistant/chat", json={"message": "Hi"})
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.get_json()["reply"], "Recovered after 503 retry.")
+            mock_sleep.assert_called_once_with(1.0)
+
         # Network unavailable
-        fake_client.interactions.create.side_effect = httpx.ConnectError("network unreachable")
+        fake_client.models.generate_content.side_effect = httpx.ConnectError("network unreachable")
         with patch.object(app_config.Config, "GEMINI_API_KEY", "super-secret-key"), \
              patch("google.genai.Client", return_value=fake_client):
             r = self.client.post("/api/assistant/chat", json={"message": "Hi"})
@@ -393,8 +469,8 @@ class AeroPulseBackendTestCase(unittest.TestCase):
             self.assertEqual(r.get_json()["error_code"], "upstream_error")
 
         # Malformed provider response
-        fake_client.interactions.create.side_effect = None
-        fake_client.interactions.create.return_value = SimpleNamespace(output_text="   ")
+        fake_client.models.generate_content.side_effect = None
+        fake_client.models.generate_content.return_value = SimpleNamespace(text="   ", candidates=[])
         with patch.object(app_config.Config, "GEMINI_API_KEY", "super-secret-key"), \
              patch("google.genai.Client", return_value=fake_client):
             r = self.client.post("/api/assistant/chat", json={"message": "Hi"})
@@ -402,7 +478,7 @@ class AeroPulseBackendTestCase(unittest.TestCase):
             self.assertEqual(r.get_json()["error_code"], "malformed_response")
 
         # Vertex AI clean isolation vs conflicting credentials check
-        fake_client.interactions.create.return_value = SimpleNamespace(output_text="Vertex reply")
+        fake_client.models.generate_content.return_value = SimpleNamespace(text="Vertex reply")
         with patch.object(app_config.Config, "GEMINI_PROVIDER", "vertex_ai"), \
              patch.object(app_config.Config, "GEMINI_API_KEY", ""), \
              patch.object(app_config.Config, "GCP_PROJECT_ID", "demo-proj"), \
@@ -508,6 +584,158 @@ class AeroPulseBackendTestCase(unittest.TestCase):
         self.assertIn(body["data_mode"], ("live", "unavailable"))
         if body["data_mode"] == "unavailable":
             self.assertIsNone(body["aqi"])
+
+    def test_open_meteo_live_provider_scenarios(self):
+        from unittest.mock import patch
+        import httpx
+
+        aq_payload = {
+            "latitude": 18.5,
+            "longitude": 73.90001,
+            "timezone": "Asia/Kolkata",
+            "timezone_abbreviation": "IST",
+            "current": {
+                "time": "2026-11-28T17:30",
+                "interval": 3600,
+                "us_aqi": 92,
+                "pm2_5": 22.9,
+                "pm10": 23.5,
+                "carbon_monoxide": 375.0,
+                "nitrogen_dioxide": 5.1,
+                "sulphur_dioxide": 5.8,
+                "ozone": 130.0,
+            },
+        }
+        wx_payload = {
+            "latitude": 18.52,
+            "longitude": 73.86,
+            "current": {
+                "temperature_2m": 28.4,
+                "relative_humidity_2m": 49,
+                "surface_pressure": 1012.0,
+                "wind_speed_10m": 11.2,
+                "wind_direction_10m": 270,
+            },
+        }
+
+        def make_resp(status_code, json_body=None, reason_phrase=""):
+            req = httpx.Request("GET", "https://example.test")
+            if json_body is not None:
+                return httpx.Response(status_code, json=json_body, request=req)
+            return httpx.Response(status_code, text=reason_phrase, request=req)
+
+        # 1. Both Air-Quality and Weather succeed; EPA uses valid us_aqi=92, India NAQI computes independently
+        class BothOkClient:
+            def __init__(self, *args, **kwargs):
+                pass
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def get(self, url, params=None):
+                if "air-quality-api" in url:
+                    self.last_aq_params = params
+                    return make_resp(200, aq_payload)
+                return make_resp(200, wx_payload)
+
+        with patch("providers.httpx.Client", BothOkClient):
+            res_epa = self.client.get("/api/aqi/current?city=pune&standard=epa&source=live")
+            self.assertEqual(res_epa.status_code, 200)
+            b_epa = res_epa.get_json()
+            self.assertEqual(b_epa["data_mode"], "live")
+            self.assertEqual(b_epa["aqi"], 92)
+            self.assertEqual(b_epa["provider_us_aqi"], 92)
+            self.assertEqual(b_epa["weather"]["tempC"], 28.4)
+            self.assertEqual(b_epa["pollutants"]["pm25"]["value"], 22.9)
+
+            res_in = self.client.get("/api/aqi/current?city=pune&standard=in&source=live")
+            self.assertEqual(res_in.status_code, 200)
+            b_in = res_in.get_json()
+            self.assertEqual(b_in["data_mode"], "live")
+            self.assertEqual(b_in["standard"], "in")
+            self.assertNotEqual(b_in["aqi"], 92)
+
+        # 2. Air-Quality succeeds but Weather fails -> AQ stays live, weather marked Unavailable
+        class AqOkWxFailClient:
+            def __init__(self, *args, **kwargs):
+                pass
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def get(self, url, params=None):
+                if "air-quality-api" in url:
+                    return make_resp(200, aq_payload)
+                return make_resp(503, {"error": True, "reason": "Weather upstream down"})
+
+        with patch("providers.httpx.Client", AqOkWxFailClient), patch("providers.time.sleep"):
+            res_partial = self.client.get("/api/aqi/current?city=pune&standard=epa&source=live")
+            self.assertEqual(res_partial.status_code, 200)
+            b_partial = res_partial.get_json()
+            self.assertEqual(b_partial["data_mode"], "live")
+            self.assertEqual(b_partial["aqi"], 92)
+            self.assertEqual(b_partial["pollutants"]["pm25"]["value"], 22.9)
+            self.assertIsNone(b_partial["weather"]["tempC"])
+            self.assertEqual(b_partial["weather"]["windSpeed"], "Unavailable")
+            self.assertTrue(any(a["id"] == "alert-weather-unavailable" for a in b_partial["alerts"]))
+
+        # 3. Air-Quality returns HTTP 400 -> unavailable with explicit HTTP 400 reason (never faked as live)
+        class Aq400Client:
+            def __init__(self, *args, **kwargs):
+                pass
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def get(self, url, params=None):
+                return make_resp(400, {"error": True, "reason": "Invalid parameter us_aqi"})
+
+        with patch("providers.httpx.Client", Aq400Client):
+            res_400 = self.client.get("/api/aqi/current?city=pune&standard=epa&source=live")
+            self.assertEqual(res_400.status_code, 200)
+            b_400 = res_400.get_json()
+            self.assertEqual(b_400["data_mode"], "unavailable")
+            self.assertIsNone(b_400["aqi"])
+            self.assertIn("HTTP 400", b_400["error"])
+            self.assertIn("Invalid parameter", b_400["error"])
+
+        # 4. Air-Quality returns HTTP 429 -> unavailable with explicit HTTP 429
+        class Aq429Client:
+            def __init__(self, *args, **kwargs):
+                pass
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def get(self, url, params=None):
+                return make_resp(429, {"error": True, "reason": "Rate limit exceeded"})
+
+        with patch("providers.httpx.Client", Aq429Client), patch("providers.time.sleep"):
+            res_429 = self.client.get("/api/aqi/current?city=pune&standard=epa&source=live")
+            self.assertEqual(res_429.status_code, 200)
+            b_429 = res_429.get_json()
+            self.assertEqual(b_429["data_mode"], "unavailable")
+            self.assertIsNone(b_429["aqi"])
+            self.assertIn("HTTP 429", b_429["error"])
+
+        # 5. Both providers time out -> unavailable, no fabricated readings
+        class BothTimeoutClient:
+            def __init__(self, *args, **kwargs):
+                pass
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def get(self, url, params=None):
+                raise httpx.ReadTimeout("Upstream timed out")
+
+        with patch("providers.httpx.Client", BothTimeoutClient), patch("providers.time.sleep"):
+            res_to = self.client.get("/api/aqi/current?city=pune&standard=epa&source=live")
+            self.assertEqual(res_to.status_code, 200)
+            b_to = res_to.get_json()
+            self.assertEqual(b_to["data_mode"], "unavailable")
+            self.assertIsNone(b_to["aqi"])
+            self.assertIn("timed out", b_to["error"].lower())
 
     def test_database_migration_sql_and_gitignore(self):
         import pathlib

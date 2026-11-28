@@ -5,12 +5,12 @@ Never invents accuracy statistics and clearly discloses demo projections.
 """
 
 from datetime import datetime, timezone
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional, Tuple
 import httpx
 
 from config import Config
 from aqi_engine import compute_aqi_from_pollutants, ugm3_to_ppb
-from providers import load_demo_cities
+from providers import OPEN_METEO_AQ_URL, fetch_open_meteo_json, load_demo_cities
 
 
 def get_history_and_forecast(city_id: str, timeframe: str = "24h", standard: str = "epa", source_mode: str = "demo") -> Dict[str, Any]:
@@ -22,7 +22,7 @@ def get_history_and_forecast(city_id: str, timeframe: str = "24h", standard: str
     generated_at = datetime.now(timezone.utc).isoformat()
 
     if source_mode == "live" and Config.ALLOW_LIVE_PROVIDERS:
-        live_result = _fetch_open_meteo_series(city, standard)
+        live_result, live_err = _fetch_open_meteo_series(city, standard)
         if live_result is not None:
             return live_result
         return {
@@ -32,7 +32,7 @@ def get_history_and_forecast(city_id: str, timeframe: str = "24h", standard: str
             "timeframe": timeframe,
             "data_mode": "unavailable",
             "generated_at": generated_at,
-            "error": "Live historical/forecast series could not be retrieved from Open-Meteo.",
+            "error": live_err or "Live historical/forecast series could not be retrieved from Open-Meteo.",
             "historical": {"labels": [], "aqi": [], "pm25": [], "pm10": [], "data_mode": "unavailable"},
             "forecast": {"labels": [], "aqi": [], "lower": [], "upper": [], "data_mode": "unavailable", "source": "Unavailable"},
         }
@@ -112,20 +112,26 @@ def get_history_and_forecast(city_id: str, timeframe: str = "24h", standard: str
     }
 
 
-def _fetch_open_meteo_series(city: Dict[str, Any], standard: str) -> Any:
+def _fetch_open_meteo_series(city: Dict[str, Any], standard: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     lat, lon = city["coords"]
-    url = (
-        f"https://air-quality-api.open-meteo.com/v1/air-quality"
-        f"?latitude={lat}&longitude={lon}"
-        f"&hourly=pm2_5,pm10,ozone,nitrogen_dioxide&past_days=1&forecast_days=2&timezone=auto"
-    )
-    try:
-        with httpx.Client(timeout=Config.HTTP_TIMEOUT_SECONDS) as client:
-            resp = client.get(url)
-            resp.raise_for_status()
-            payload = resp.json()
-    except Exception:
-        return None
+    params = {
+        "latitude": lat,
+        "longitude": lon,
+        "hourly": "pm2_5,pm10,ozone,nitrogen_dioxide",
+        "past_days": 1,
+        "forecast_days": 2,
+        "timezone": "auto",
+    }
+    headers = {"Accept": "application/json", "User-Agent": "AeroPulse/2.0"}
+    with httpx.Client(timeout=Config.HTTP_TIMEOUT_SECONDS, headers=headers) as client:
+        payload, err = fetch_open_meteo_json(
+            client,
+            OPEN_METEO_AQ_URL,
+            params,
+            provider_label="Open-Meteo Air Quality Series",
+        )
+    if payload is None:
+        return None, err
 
     hourly = payload.get("hourly") or {}
     times = hourly.get("time") or []
@@ -135,7 +141,7 @@ def _fetch_open_meteo_series(city: Dict[str, Any], standard: str) -> Any:
     no2_list = hourly.get("nitrogen_dioxide") or []
 
     if not times:
-        return None
+        return None, "Open-Meteo Air Quality Series returned empty hourly timestamps."
 
     # First 24 points = past 24h observations/reanalysis; next 24 points = +24h forecast
     hist_slice = range(0, min(24, len(times)), 3)
@@ -199,4 +205,4 @@ def _fetch_open_meteo_series(city: Dict[str, Any], standard: str) -> Any:
             "source": "Open-Meteo CAMS Atmospheric Forecast",
             "uncertainty_note": "Forecast values are model outputs subject to meteorological uncertainty; shaded band illustrates increasing dispersion uncertainty over time.",
         },
-    }
+    }, None

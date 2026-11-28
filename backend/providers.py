@@ -8,13 +8,22 @@ Preserves missing values as None and never silently masks failed live requests a
 """
 
 import json
+import logging
 import os
+import time
 from datetime import datetime, timezone
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional, List, Tuple
 import httpx
 
 from config import Config
-from aqi_engine import compute_aqi_from_pollutants, ugm3_to_ppb, mgm3_to_ppm
+from aqi_engine import classify_aqi, compute_aqi_from_pollutants, ugm3_to_ppb, mgm3_to_ppm
+
+logger = logging.getLogger(__name__)
+
+OPEN_METEO_AQ_URL = "https://air-quality-api.open-meteo.com/v1/air-quality"
+OPEN_METEO_WX_URL = "https://api.open-meteo.com/v1/forecast"
+OPEN_METEO_AQ_CURRENT_VARS = "us_aqi,pm10,pm2_5,carbon_monoxide,nitrogen_dioxide,sulphur_dioxide,ozone"
+OPEN_METEO_WX_CURRENT_VARS = "temperature_2m,relative_humidity_2m,surface_pressure,wind_speed_10m,wind_direction_10m"
 
 POLLUTANT_META = {
     "pm25": {"symbol": "PM2.5", "name": "Fine Particulate Matter", "unit": "µg/m³", "limit": 15.0, "impact": "Penetrates deep alveolar sacs and enters systemic circulation", "source": "Combustion engines, biomass burning, secondary aerosols"},
@@ -265,42 +274,139 @@ def get_city_telemetry(city_id: str, standard: str = "epa", source_mode: str = "
     }
 
 
+def _extract_open_meteo_error_reason(response: Optional[httpx.Response]) -> str:
+    if response is None:
+        return "No upstream response"
+    try:
+        payload = response.json()
+        if isinstance(payload, dict) and isinstance(payload.get("reason"), str) and payload["reason"].strip():
+            return payload["reason"].strip()[:180]
+    except Exception:
+        pass
+    phrase = getattr(response, "reason_phrase", None)
+    if isinstance(phrase, str) and phrase.strip():
+        return phrase.strip()[:120]
+    text = getattr(response, "text", None)
+    if isinstance(text, str) and text.strip():
+        return text.strip()[:140]
+    return f"HTTP {response.status_code}"
+
+
+def _parse_retry_after_seconds(response: Optional[httpx.Response]) -> Optional[float]:
+    if response is None or not getattr(response, "headers", None):
+        return None
+    raw = response.headers.get("retry-after") or response.headers.get("Retry-After")
+    if not raw:
+        return None
+    try:
+        secs = float(str(raw).strip())
+        return min(max(0.1, secs), 2.5)
+    except (TypeError, ValueError):
+        return None
+
+
+def fetch_open_meteo_json(
+    client: httpx.Client,
+    url: str,
+    params: Dict[str, Any],
+    provider_label: str,
+    max_retries: int = 1,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """
+    Execute a GET request against Open-Meteo with bounded retries on transient failures,
+    logging exact HTTP status codes and safe upstream error reasons.
+    """
+    last_error = f"{provider_label} request failed"
+    for attempt in range(max_retries + 1):
+        try:
+            resp = client.get(url, params=params)
+            resp.raise_for_status()
+            payload = resp.json()
+            if not isinstance(payload, dict):
+                return None, f"{provider_label} returned malformed payload"
+            if payload.get("error") is True:
+                reason = str(payload.get("reason") or "Unknown API error")[:180]
+                logger.warning("[AeroPulse %s] Upstream API error payload: %s", provider_label, reason)
+                return None, f"{provider_label} API error: {reason}"
+            return payload, None
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code if exc.response is not None else "unknown"
+            reason = _extract_open_meteo_error_reason(exc.response)
+            last_error = f"{provider_label} failed (HTTP {status}): {reason}"
+            logger.warning("[AeroPulse %s] HTTP %s: %s (attempt %d/%d)", provider_label, status, reason, attempt + 1, max_retries + 1)
+            if status in (429, 500, 502, 503, 504) and attempt < max_retries:
+                delay = _parse_retry_after_seconds(exc.response) or (0.5 * (attempt + 1))
+                time.sleep(delay)
+                continue
+            return None, last_error
+        except httpx.TimeoutException:
+            last_error = f"{provider_label} timed out after {Config.HTTP_TIMEOUT_SECONDS}s"
+            logger.warning("[AeroPulse %s] Request timed out (attempt %d/%d)", provider_label, attempt + 1, max_retries + 1)
+            if attempt < max_retries:
+                time.sleep(0.5)
+                continue
+            return None, last_error
+        except (httpx.RequestError, ValueError) as exc:
+            last_error = f"{provider_label} request failed: {type(exc).__name__}"
+            logger.warning("[AeroPulse %s] Request error %s (attempt %d/%d)", provider_label, type(exc).__name__, attempt + 1, max_retries + 1)
+            if attempt < max_retries and isinstance(exc, httpx.RequestError):
+                time.sleep(0.4)
+                continue
+            return None, last_error
+    return None, last_error
+
+
+def _fetch_open_meteo_air_quality(client: httpx.Client, lat: float, lon: float) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    return fetch_open_meteo_json(
+        client,
+        OPEN_METEO_AQ_URL,
+        {
+            "latitude": lat,
+            "longitude": lon,
+            "current": OPEN_METEO_AQ_CURRENT_VARS,
+            "timezone": "auto",
+        },
+        provider_label="Open-Meteo Air Quality",
+    )
+
+
+def _fetch_open_meteo_weather(client: httpx.Client, lat: float, lon: float) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    return fetch_open_meteo_json(
+        client,
+        OPEN_METEO_WX_URL,
+        {
+            "latitude": lat,
+            "longitude": lon,
+            "current": OPEN_METEO_WX_CURRENT_VARS,
+            "timezone": "auto",
+        },
+        provider_label="Open-Meteo Weather",
+    )
+
+
+def _is_valid_us_aqi(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= 500
+
+
 def _fetch_live_city_telemetry(base: Dict[str, Any], standard: str) -> Dict[str, Any]:
     """
-    Fetches live air quality & weather from Open-Meteo (free, no key required).
-    On failure, returns explicit 'unavailable' payload—never silently faking live readings.
+    Fetches live air quality & weather separately from Open-Meteo (free, no key required).
+    Air-quality success is preserved even if the separate weather request fails.
+    On air-quality failure, returns explicit 'unavailable' payload—never faking live readings.
     """
     if not Config.ALLOW_LIVE_PROVIDERS:
         return _unavailable_payload(base, standard, "Live providers are disabled in backend configuration.")
 
     lat, lon = base["coords"]
-    aq_url = (
-        f"https://air-quality-api.open-meteo.com/v1/air-quality"
-        f"?latitude={lat}&longitude={lon}"
-        f"&current=pm10,pm2_5,carbon_monoxide,nitrogen_dioxide,sulphur_dioxide,ozone"
-        f"&hourly=pm2_5,pm10,ozone,nitrogen_dioxide&past_days=1&forecast_days=2&timezone=auto"
-    )
-    wx_url = (
-        f"https://api.open-meteo.com/v1/forecast"
-        f"?latitude={lat}&longitude={lon}"
-        f"&current=temperature_2m,relative_humidity_2m,surface_pressure,wind_speed_10m,wind_direction_10m"
-        f"&timezone=auto"
-    )
-
-    try:
-        with httpx.Client(timeout=Config.HTTP_TIMEOUT_SECONDS) as client:
-            aq_resp = client.get(aq_url)
-            aq_resp.raise_for_status()
-            aq_json = aq_resp.json()
-
-            wx_resp = client.get(wx_url)
-            wx_resp.raise_for_status()
-            wx_json = wx_resp.json()
-    except Exception as exc:
-        return _unavailable_payload(base, standard, f"External Open-Meteo provider request failed: {type(exc).__name__}")
+    headers = {"Accept": "application/json", "User-Agent": "AeroPulse/2.0"}
+    with httpx.Client(timeout=Config.HTTP_TIMEOUT_SECONDS, headers=headers) as client:
+        aq_json, aq_err = _fetch_open_meteo_air_quality(client, lat, lon)
+        if aq_json is None:
+            return _unavailable_payload(base, standard, aq_err or "External Open-Meteo Air Quality provider request failed.")
+        wx_json, wx_err = _fetch_open_meteo_weather(client, lat, lon)
 
     curr_aq = aq_json.get("current") or {}
-    curr_wx = wx_json.get("current") or {}
+    curr_wx = (wx_json.get("current") or {}) if isinstance(wx_json, dict) else {}
 
     pm25 = curr_aq.get("pm2_5")
     pm10 = curr_aq.get("pm10")
@@ -322,28 +428,57 @@ def _fetch_live_city_telemetry(base: Dict[str, Any], standard: str) -> Dict[str,
         "so2": so2_ppb,
         "co": co_ppm,
     }
-    aqi_info = compute_aqi_from_pollutants(pollutant_values, standard=standard)
+    std = (standard or "epa").lower()
+    aqi_info = compute_aqi_from_pollutants(pollutant_values, standard=std)
+
+    provider_us_aqi = curr_aq.get("us_aqi")
+    valid_provider_us_aqi = round(provider_us_aqi) if _is_valid_us_aqi(provider_us_aqi) else None
+    if std == "epa" and valid_provider_us_aqi is not None:
+        display_aqi = valid_provider_us_aqi
+        display_cls = classify_aqi(display_aqi, "epa")
+    else:
+        display_aqi = aqi_info["aqi"]
+        display_cls = {
+            "category": aqi_info["category"],
+            "status_class": aqi_info["status_class"],
+            "color": aqi_info["color"],
+            "health_interpretation": aqi_info["health_interpretation"],
+        }
+
     raw_pollutants = {k: {"value": v} for k, v in pollutant_values.items()}
     enriched_pollutants = _enrich_pollutants(raw_pollutants)
 
-    temp_c = curr_wx.get("temperature_2m")
-    temp_f = round((temp_c * 9 / 5) + 32, 1) if temp_c is not None else None
-    wind_kmh = curr_wx.get("wind_speed_10m")
-    wind_dir = _wind_deg_to_compass(curr_wx.get("wind_direction_10m"))
     obs_time = curr_aq.get("time") or datetime.now(timezone.utc).isoformat()
-
-    weather = {
-        "tempC": temp_c,
-        "tempF": temp_f,
-        "humidity": curr_wx.get("relative_humidity_2m"),
-        "windSpeedKmh": wind_kmh,
-        "windSpeed": f"{wind_kmh} km/h" if wind_kmh is not None else "Unavailable",
-        "windDirection": wind_dir,
-        "pressure": f"{curr_wx.get('surface_pressure')} hPa" if curr_wx.get("surface_pressure") is not None else "Unavailable",
-        "uvIndex": "N/A (Open-Meteo)",
-        "visibility": "N/A",
-        "condition": "Live Atmospheric Observation",
-    }
+    if wx_json is not None:
+        temp_c = curr_wx.get("temperature_2m")
+        temp_f = round((temp_c * 9 / 5) + 32, 1) if temp_c is not None else None
+        wind_kmh = curr_wx.get("wind_speed_10m")
+        wind_dir = _wind_deg_to_compass(curr_wx.get("wind_direction_10m"))
+        weather = {
+            "tempC": temp_c,
+            "tempF": temp_f,
+            "humidity": curr_wx.get("relative_humidity_2m"),
+            "windSpeedKmh": wind_kmh,
+            "windSpeed": f"{wind_kmh} km/h" if wind_kmh is not None else "Unavailable",
+            "windDirection": wind_dir,
+            "pressure": f"{curr_wx.get('surface_pressure')} hPa" if curr_wx.get("surface_pressure") is not None else "Unavailable",
+            "uvIndex": "N/A (Open-Meteo)",
+            "visibility": "N/A",
+            "condition": "Live Atmospheric Observation",
+        }
+    else:
+        weather = {
+            "tempC": None,
+            "tempF": None,
+            "humidity": None,
+            "windSpeedKmh": None,
+            "windSpeed": "Unavailable",
+            "windDirection": "N/A",
+            "pressure": "Unavailable",
+            "uvIndex": "Unavailable",
+            "visibility": "Unavailable",
+            "condition": "Weather Telemetry Unavailable",
+        }
 
     # Preserve station list metadata with unavailable live station-level sub-feeds
     stations = [
@@ -367,7 +502,22 @@ def _fetch_live_city_telemetry(base: Dict[str, Any], standard: str) -> Dict[str,
         for st in base.get("stations", [])
     ]
 
-    alerts = _build_alerts(base["name"], aqi_info, enriched_pollutants, [], "live")
+    alert_aqi_info = {
+        **aqi_info,
+        "aqi": display_aqi,
+        "category": display_cls["category"],
+    }
+    alerts = _build_alerts(base["name"], alert_aqi_info, enriched_pollutants, [], "live")
+    if wx_json is None and wx_err:
+        alerts.append({
+            "id": "alert-weather-unavailable",
+            "severity": "info",
+            "kind": "system",
+            "title": "Weather Dispersion Data Unavailable",
+            "message": f"Live air-quality readings are active, though meteorological context could not be retrieved ({wx_err}).",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        })
+
     who_ratio_str = (
         f"{round(((pm25 - 15.0) / 15.0) * 100)}% vs WHO 24h (15 µg/m³)"
         if pm25 is not None else "WHO comparison unavailable"
@@ -381,28 +531,28 @@ def _fetch_live_city_telemetry(base: Dict[str, Any], standard: str) -> Dict[str,
         "timezone": aq_json.get("timezone_abbreviation", "UTC"),
         "coords": base["coords"],
         "data_mode": "live",
-        "data_source": "Open-Meteo Air Quality & Weather API (CAMS/ECMWF)",
+        "data_source": "Open-Meteo Air Quality & Weather API (CAMS/ECMWF)" if wx_json is not None else "Open-Meteo Air Quality API (CAMS/ECMWF)",
         "freshness": "Live Upstream Fetch",
         "lastUpdated": obs_time,
         "lastUpdatedLabel": obs_time.replace("T", " "),
-        "aqi": aqi_info["aqi"],
+        "aqi": display_aqi,
+        "provider_us_aqi": valid_provider_us_aqi,
         "standard": aqi_info["standard"],
-        "status": aqi_info["category"],
-        "statusClass": aqi_info["status_class"],
-        "statusColor": aqi_info["color"],
-        "healthInterpretation": aqi_info["health_interpretation"],
+        "status": display_cls["category"],
+        "statusClass": display_cls["status_class"],
+        "statusColor": display_cls["color"],
+        "healthInterpretation": display_cls["health_interpretation"],
         "aqiLimitations": aqi_info["limitations"],
         "subIndices": aqi_info["sub_indices"],
         "primaryPollutant": aqi_info["dominant_pollutant"] or "Unavailable",
         "whoComparison": who_ratio_str,
-        "headline": f"Live {aqi_info['category']} Air Quality",
+        "headline": f"Live {display_cls['category']} Air Quality",
         "description": "Live gridded atmospheric composition and meteorological observations fetched from Open-Meteo.",
         "weather": weather,
-        "recommendations": _build_recommendations(aqi_info["aqi"]),
+        "recommendations": _build_recommendations(display_aqi),
         "pollutants": enriched_pollutants,
         "stations": stations,
         "alerts": alerts,
-        "_open_meteo_hourly": aq_json.get("hourly"),
     }
 
 

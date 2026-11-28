@@ -726,7 +726,7 @@ window.AeroDataService = (function () {
               history: Array.isArray(history) ? history.slice(-12) : [],
               session_id: sessionId
             }),
-            signal: AbortSignal.timeout(45000)
+            signal: AbortSignal.timeout(65000)
           });
           const data = await resp.json().catch(() => null);
           if (resp.ok && data) {

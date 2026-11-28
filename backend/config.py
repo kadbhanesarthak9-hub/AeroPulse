@@ -35,6 +35,7 @@ class Config:
     GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
     GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-4-hydrogen").strip()
     GEMINI_TIMEOUT_SECONDS = float(os.environ.get("GEMINI_TIMEOUT_SECONDS", "30.0"))
+    GEMINI_MAX_RETRIES = int(os.environ.get("GEMINI_MAX_RETRIES", "2"))
     AI_MAX_HISTORY_TURNS = int(os.environ.get("AI_MAX_HISTORY_TURNS", "12"))
     AI_RATE_LIMIT_PER_MIN = int(os.environ.get("AI_RATE_LIMIT_PER_MIN", "30"))
     OPENAQ_API_KEY = os.environ.get("OPENAQ_API_KEY", "").strip()
@@ -42,7 +43,7 @@ class Config:
 
     # Live provider settings
     ALLOW_LIVE_PROVIDERS = os.environ.get("ALLOW_LIVE_PROVIDERS", "true").lower() == "true"
-    HTTP_TIMEOUT_SECONDS = float(os.environ.get("HTTP_TIMEOUT_SECONDS", "6.0"))
+    HTTP_TIMEOUT_SECONDS = float(os.environ.get("HTTP_TIMEOUT_SECONDS", "8.0"))
 
     # Optional Google Cloud integration flags (only active if explicitly configured)
     GCP_PROJECT_ID = (os.environ.get("GCP_PROJECT_ID") or os.environ.get("GOOGLE_CLOUD_PROJECT") or "").strip()
