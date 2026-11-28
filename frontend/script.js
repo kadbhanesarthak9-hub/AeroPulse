@@ -23,7 +23,7 @@ const DEFAULT_SETTINGS = {
   aqiStandard: 'epa',
   alertThreshold: 100,
   defaultCity: 'new-york',
-  dataSourceMode: (typeof window !== 'undefined' && window.location?.protocol?.startsWith('http')) ? 'flask-demo' : 'demo',
+  dataSourceMode: (typeof window !== 'undefined' && window.location?.protocol?.startsWith('http')) ? 'flask-live' : 'demo',
   toastAlerts: true,
   sensitiveAlerts: true,
   showSuggestions: true,
@@ -63,6 +63,20 @@ const AeroApp = {
 
   async init() {
     this.loadSavedSettings();
+    const hasHttpOrigin = typeof window !== 'undefined' && window.location?.protocol?.startsWith('http');
+    let prefetchedCaps = null;
+    if (hasHttpOrigin && window.AeroDataService) {
+      prefetchedCaps = await window.AeroDataService.getCapabilities();
+      if (!this._hasSavedModePreference) {
+        if (!prefetchedCaps) {
+          this.settings.dataSourceMode = 'demo';
+          window.AeroDataService.setMode('demo');
+        } else if (prefetchedCaps.capabilities?.live_open_meteo_enabled === false) {
+          this.settings.dataSourceMode = 'flask-demo';
+          window.AeroDataService.setMode('flask-demo');
+        }
+      }
+    }
     this.currentCityId = this.settings.defaultCity || 'new-york';
     this.initTheme();
     this.updateGreeting();
@@ -90,17 +104,21 @@ const AeroApp = {
     await this.loadCityData(this.currentCityId);
     this.renderStationsDirectory();
     this.restoreOrRenderWelcomeChat();
-    this.refreshCopilotStatus();
+    this.refreshCopilotStatus(prefetchedCaps);
 
     if (window.lucide) window.lucide.createIcons();
   },
 
   loadSavedSettings() {
+    this._hasSavedModePreference = false;
     try {
       const raw = localStorage.getItem('aeropulse_settings');
       if (raw) {
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed === 'object') {
+          if (typeof parsed.dataSourceMode === 'string') {
+            this._hasSavedModePreference = true;
+          }
           this.settings = { ...DEFAULT_SETTINGS, ...parsed };
         }
       }
@@ -1587,7 +1605,7 @@ const AeroApp = {
     }
   },
 
-  async refreshCopilotStatus() {
+  async refreshCopilotStatus(prefetchedCaps = null) {
     if (window.AeroDataService?.mode === 'demo') {
       this._applyCopilotStatusUI({
         state: 'demo',
@@ -1596,7 +1614,7 @@ const AeroApp = {
       return;
     }
 
-    const caps = await window.AeroDataService.getCapabilities();
+    const caps = prefetchedCaps || await window.AeroDataService.getCapabilities();
     if (!caps) {
       this._applyCopilotStatusUI({
         state: 'service_unavailable',

@@ -467,9 +467,9 @@ window.AeroDataService = (function () {
     ? window.location.origin
     : 'http://127.0.0.1:5000';
   const service = {
-    // Automatically route through Flask REST API when served over HTTP(S);
+    // Automatically route through Flask Live Open-Meteo when served over HTTP(S);
     // keep zero-backend demo dataset when opened offline via file://.
-    mode: hasHttpOrigin ? 'flask-demo' : 'demo', // 'demo' | 'flask-demo' | 'flask-live'
+    mode: hasHttpOrigin ? 'flask-live' : 'demo', // 'demo' | 'flask-demo' | 'flask-live'
     flaskBaseUrl: defaultBaseUrl,
 
     setMode(newMode) { this.mode = newMode; },
@@ -477,7 +477,7 @@ window.AeroDataService = (function () {
 
     async getCapabilities() {
       try {
-        const resp = await fetch(`${this.flaskBaseUrl}/health`, { signal: AbortSignal.timeout(2500) });
+        const resp = await fetch(`${this.flaskBaseUrl}/health`, { signal: AbortSignal.timeout(4500) });
         if (!resp.ok) return null;
         return await resp.json();
       } catch (_) {
@@ -603,7 +603,7 @@ window.AeroDataService = (function () {
         try {
           const resp = await fetch(`${this.flaskBaseUrl}/api/aqi/current?city=${encodeURIComponent(cityId)}&standard=${encodeURIComponent(standard)}&source=${src}`, {
             headers: { Accept: 'application/json' },
-            signal: AbortSignal.timeout(6500)
+            signal: AbortSignal.timeout(15000)
           });
           if (resp.ok) return await resp.json();
         } catch (err) {
@@ -634,7 +634,7 @@ window.AeroDataService = (function () {
         const src = this.mode === 'flask-live' ? 'live' : 'demo';
         try {
           const resp = await fetch(`${this.flaskBaseUrl}/api/aqi/history?city=${encodeURIComponent(cityId)}&range=${encodeURIComponent(range)}&standard=${encodeURIComponent(standard)}&source=${src}`, {
-            signal: AbortSignal.timeout(6500)
+            signal: AbortSignal.timeout(15000)
           });
           if (resp.ok) return await resp.json();
         } catch (err) {
