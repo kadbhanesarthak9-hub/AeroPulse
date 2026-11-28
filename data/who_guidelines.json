@@ -1,0 +1,52 @@
+{
+  "source": "World Health Organization 2021 Global Air Quality Guidelines",
+  "guidelines": {
+    "PM2.5": {
+      "averaging_time": "24-hour mean",
+      "target_value": 15.0,
+      "unit": "µg/m³",
+      "annual_target": 5.0,
+      "description": "Fine particulate matter capable of deep alveolar penetration."
+    },
+    "PM10": {
+      "averaging_time": "24-hour mean",
+      "target_value": 45.0,
+      "unit": "µg/m³",
+      "annual_target": 15.0,
+      "description": "Coarse particles capable of settling in upper bronchioles."
+    },
+    "O3": {
+      "averaging_time": "8-hour peak season",
+      "target_value": 100.0,
+      "unit": "µg/m³",
+      "description": "Secondary photochemical oxidant irritating respiratory tract."
+    },
+    "NO2": {
+      "averaging_time": "24-hour mean",
+      "target_value": 25.0,
+      "unit": "µg/m³",
+      "annual_target": 10.0,
+      "description": "Combustion byproduct triggering asthmatic hyperreactivity."
+    },
+    "SO2": {
+      "averaging_time": "24-hour mean",
+      "target_value": 40.0,
+      "unit": "µg/m³",
+      "description": "Combustion of sulfur-rich fuels, causing bronchoconstriction."
+    },
+    "CO": {
+      "averaging_time": "24-hour mean",
+      "target_value": 4.0,
+      "unit": "mg/m³",
+      "description": "Odorless toxic gas competitively binding to hemoglobin."
+    }
+  },
+  "us_epa_aqi_scale": [
+    { "range": [0, 50], "status": "Good", "color": "#34C759", "impact": "Air quality is satisfactory, poses little or no risk." },
+    { "range": [51, 100], "status": "Moderate", "color": "#FF9500", "impact": "Acceptable; small risk for people with unusual sensitivity." },
+    { "range": [101, 150], "status": "Unhealthy for Sensitive Groups", "color": "#FF6B00", "impact": "Sensitive groups may experience health effects." },
+    { "range": [151, 200], "status": "Unhealthy", "color": "#FF3B30", "impact": "Some members of the general public may experience health effects." },
+    { "range": [201, 300], "status": "Very Unhealthy", "color": "#AF52DE", "impact": "Health alert: serious risk of health effects for everyone." },
+    { "range": [301, 500], "status": "Hazardous", "color": "#7F1D1D", "impact": "Emergency conditions: entire population likely affected." }
+  ]
+}

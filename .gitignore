@@ -1,0 +1,27 @@
+# OS files
+.DS_Store
+Thumbs.db
+
+# Python virtual environment & cache
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+ENV/
+# Environment & secrets (never commit credentials)
+.env
+.env.*
+!.env.example
+
+# IDEs
+.vscode/
+.idea/
+
+# Node / Scratch
+node_modules/
+npm-debug.log
+
+# Unrelated local subprojects & agent tooling
+dpu-mcq-extension/
+.agents/

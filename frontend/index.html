@@ -1,0 +1,956 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>AeroPulse • Urban Air Quality Intelligence Platform</title>
+
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="">
+  <link rel="icon" type="image/svg+xml" href="assets/logo.svg">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="ap-atmosphere" aria-hidden="true"></div>
+  <div class="ap-atmosphere-contours" aria-hidden="true"></div>
+
+  <div class="ap-surround">
+    <!-- Floating Glass Pill Header -->
+    <header class="ap-top">
+      <div class="topbar-brand-group">
+        <button class="icon-btn mobile-menu-btn" id="mobileMenuBtn" aria-label="Toggle Navigation Menu">
+          <i data-lucide="menu"></i>
+        </button>
+        <div class="ap-brand">
+          <span class="ap-logo" aria-hidden="true"><i data-lucide="wind"></i></span>
+          <div class="ap-brand-text">
+            <strong>AEROPULSE</strong>
+            <small>Urban Air Intelligence</small>
+          </div>
+        </div>
+      </div>
+
+      <!-- Signature Iridescent Orb Quick-Command & Copilot Launcher -->
+      <button type="button" class="ap-ask" id="openQuickCommandBtn" aria-label="Open quick command search for views and cities">
+        <span class="ap-orb" aria-hidden="true"></span>
+        <span class="ap-prompt" id="askPillPrompt">Ask or jump to any city or module…</span>
+        <span class="ap-kbd">Ctrl K</span>
+      </button>
+
+      <div class="topbar-controls">
+        <div class="search-container" id="searchContainer">
+          <i data-lucide="search" class="search-icon"></i>
+          <input type="text" class="search-input" id="citySearchInput" placeholder="Search city or station..." autocomplete="off" aria-label="Search city or station">
+          <button class="search-clear-btn hidden" id="searchClearBtn" aria-label="Clear search"><i data-lucide="x"></i></button>
+          <div class="search-dropdown hidden" id="searchDropdown"></div>
+        </div>
+
+        <div class="location-selector-wrap">
+          <label for="quickCitySelect" class="sr-only">Select City</label>
+          <div class="select-box">
+            <i data-lucide="globe" class="select-icon"></i>
+            <select id="quickCitySelect" class="city-select">
+              <option value="new-york" selected>New York, USA</option>
+              <option value="pune">Pune, India</option>
+              <option value="mumbai">Mumbai, India</option>
+              <option value="nashik">Nashik, India</option>
+              <option value="palghar">Palghar, India</option>
+              <option value="thane">Thane, India</option>
+              <option value="nagpur">Nagpur, India</option>
+              <option value="chhatrapati-sambhajinagar">Chhatrapati Sambhajinagar, India</option>
+              <option value="kolhapur">Kolhapur, India</option>
+              <option value="solapur">Solapur, India</option>
+              <option value="satara">Satara, India</option>
+              <option value="sangli">Sangli, India</option>
+              <option value="ratnagiri">Ratnagiri, India</option>
+              <option value="bengaluru">Bengaluru, India</option>
+              <option value="delhi">Delhi, India</option>
+              <option value="tokyo">Tokyo, Japan</option>
+              <option value="london">London, UK</option>
+              <option value="paris">Paris, France</option>
+              <option value="san-francisco">San Francisco, USA</option>
+              <option value="zurich">Zurich, Switzerland</option>
+              <option value="singapore">Singapore</option>
+              <option value="sydney">Sydney, Australia</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="demo-badge-wrap" id="demoBadgeWrap" role="button" tabindex="0" title="Click for data source details">
+          <span class="demo-tag" id="topbarModeTag">DEMO DATA</span>
+          <span class="demo-tag-sub" id="topbarModeSub">Simulated</span>
+        </div>
+
+        <button type="button" class="icon-btn" id="themeToggleBtn" aria-label="Switch color theme" title="Toggle Light / Dark theme">
+          <i data-lucide="sun" id="themeToggleIcon"></i>
+        </button>
+
+        <div class="notification-wrap">
+          <button class="icon-btn" id="notificationBtn" aria-label="View system alerts">
+            <i data-lucide="bell"></i>
+            <span class="notification-indicator" id="notificationDot"></span>
+          </button>
+          <div class="notification-popover hidden" id="notificationPopover">
+            <div class="popover-header">
+              <h4>Alert Centre</h4>
+              <button class="text-btn" id="markAllReadBtn">Mark read</button>
+            </div>
+            <div class="notification-list" id="notificationList"></div>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <!-- Spatial Glass Workspace -->
+    <div class="ap-workspace">
+      <div class="sidebar-backdrop" id="sidebarBackdrop"></div>
+
+      <!-- Frosted Glass Navigation Rail -->
+      <aside class="sidebar" id="sidebar" aria-label="Primary Sidebar">
+        <nav class="nav-menu" role="navigation" aria-label="Main Navigation">
+          <span class="nav-group-label">Intelligence</span>
+          <button class="nav-item active" data-target="overview" id="nav-overview">
+            <i data-lucide="layout-dashboard"></i><span>Command Centre</span>
+          </button>
+          <button class="nav-item" data-target="monitoring" id="nav-monitoring">
+            <i data-lucide="activity"></i><span>Live Air Intelligence</span>
+          </button>
+          <button class="nav-item" data-target="map-view" id="nav-map">
+            <i data-lucide="map-pin"></i><span>Geo Intelligence</span>
+          </button>
+          <button class="nav-item" data-target="stations" id="nav-stations">
+            <i data-lucide="radio"></i><span>Monitoring Stations</span>
+          </button>
+          <button class="nav-item" data-target="analytics" id="nav-analytics">
+            <i data-lucide="trending-up"></i><span>Predictive Analytics</span>
+          </button>
+
+          <span class="nav-group-label">Advisory &amp; Compare</span>
+          <button class="nav-item" data-target="assistant" id="nav-assistant">
+            <i data-lucide="sparkles"></i><span>AI Air Copilot</span>
+            <span class="badge-pill" id="copilotSidebarBadge">AI</span>
+          </button>
+          <button class="nav-item" data-target="comparison" id="nav-comparison">
+            <i data-lucide="git-compare"></i><span>City Comparison</span>
+          </button>
+          <button class="nav-item" data-target="health" id="nav-health">
+            <i data-lucide="shield-plus"></i><span>Family Wellness</span>
+          </button>
+          <button class="nav-item" data-target="indoor" id="nav-indoor">
+            <i data-lucide="home"></i><span>Indoor Air Advisor</span>
+          </button>
+
+          <span class="nav-group-label">System</span>
+          <button class="nav-item" data-target="settings" id="nav-settings">
+            <i data-lucide="settings"></i><span>Settings</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-footer">
+          <div class="engine-status-card" id="engineStatusCard">
+            <div class="status-indicator-dot demo" id="sidebarStatusDot"></div>
+            <div class="status-meta">
+              <span class="status-label" id="sidebarEngineTitle">Mode: Demo Simulation</span>
+              <span class="status-desc" id="backendStatusLabel">US EPA AQI (0–500)</span>
+            </div>
+            <button class="status-action-btn" id="openBackendModalBtn" title="Data Transparency" aria-label="Data Transparency">
+              <i data-lucide="info"></i>
+            </button>
+          </div>
+          <div class="sidebar-version" id="topbarStandardLabel">US EPA AQI</div>
+        </div>
+      </aside>
+
+      <!-- Main Frosted Glass Stage -->
+      <main class="ap-stage">
+        <div class="disclaimer-banner" id="globalDisclaimerBanner" role="alert">
+          <i data-lucide="info"></i>
+          <span id="globalBannerText"><strong>DEMO MODE NOTICE:</strong> Displaying curated baseline air-quality data. Switch to Live Providers in Settings to query Open-Meteo or connect Gemini on the Flask backend.</span>
+          <button class="banner-dismiss-btn" id="dismissBannerBtn" aria-label="Dismiss banner">&times;</button>
+        </div>
+
+        <div class="content-container">
+          <!-- 1. COMMAND CENTRE -->
+          <section id="section-overview" class="view-section active">
+            <div class="section-header">
+              <div>
+                <div class="greeting-line" id="greetingLine">Good Morning • Understand Your Air. Protect Your Tomorrow.</div>
+                <h1 class="page-title" id="overviewCityName">New York Metropolitan Area</h1>
+                <p class="page-subtitle" id="overviewSubline">United States • Standard: US EPA AQI (0–500)</p>
+              </div>
+              <div class="header-actions">
+                <span class="data-mode-pill demo" id="overviewDataModePill">DEMO DATA</span>
+                <div class="last-updated-box">
+                  <span class="sync-dot"></span>
+                  <span>Updated: <strong class="mono-num" id="overviewLastUpdated">—</strong></span>
+                </div>
+                <button class="btn btn-secondary" id="refreshDataBtn">
+                  <i data-lucide="refresh-cw" id="refreshIcon"></i><span>Refresh</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Hero Spatial Row: Emerald-Teal AQI Card + Interactive Basin Map -->
+            <div class="hero-stage-grid">
+              <div class="card aqi-hero-card" id="aqiSummaryCard">
+                <div class="card-header">
+                  <div>
+                    <h2 class="card-title">Air Quality Index (AQI)</h2>
+                    <span class="card-sub" id="aqiStandardSubtitle">Calculated via US EPA Breakpoints • Index ≠ Raw Concentration</span>
+                  </div>
+                  <span class="aqi-badge status-good" id="aqiBadgeStatus">Good</span>
+                </div>
+
+                <div class="aqi-display-row">
+                  <div class="aqi-score-container">
+                    <svg viewBox="0 0 120 120" class="circular-chart" aria-hidden="true">
+                      <path d="M18 102 A 50 50 0 1 1 102 102" fill="none" stroke="rgba(255,255,255,0.18)" stroke-width="9" stroke-linecap="round"/>
+                      <path class="circle-fill" id="aqiCircleProgress" stroke-dasharray="0, 300" d="M18 102 A 50 50 0 1 1 102 102" fill="none" stroke="#b8f1dd" stroke-width="9" stroke-linecap="round"/>
+                    </svg>
+                    <div class="aqi-number-inner">
+                      <span class="aqi-value" id="overviewAqiValue">—</span>
+                      <span class="aqi-unit" id="overviewAqiUnit">US AQI</span>
+                    </div>
+                  </div>
+
+                  <div class="aqi-details-col">
+                    <div class="aqi-status-text" id="aqiStatusHeadline">Loading telemetry...</div>
+                    <p class="aqi-desc" id="aqiStatusDetail"></p>
+                    <div class="aqi-meta-pills">
+                      <div class="meta-pill">
+                        <span class="pill-label">Main Contributor</span>
+                        <strong class="pill-val" id="overviewPrimaryPollutant">—</strong>
+                      </div>
+                      <div class="meta-pill">
+                        <span class="pill-label">WHO 2021 PM2.5</span>
+                        <strong class="pill-val mono-num" id="overviewWhoComparison">—</strong>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div>
+                  <div class="spectrum-wrap">
+                    <div class="spectrum-pointer" id="aqiSpectrumPointer" style="left: 10%;"></div>
+                    <div class="spectrum-bar">
+                      <div class="spectrum-step good" title="0-50 Good"></div>
+                      <div class="spectrum-step moderate" title="51-100 Moderate"></div>
+                      <div class="spectrum-step sensitive" title="101-150 Sensitive"></div>
+                      <div class="spectrum-step unhealthy" title="151-200 Unhealthy"></div>
+                      <div class="spectrum-step very-unhealthy" title="201-300 Very Unhealthy"></div>
+                      <div class="spectrum-step hazardous" title="301+ Hazardous"></div>
+                    </div>
+                    <div class="spectrum-labels">
+                      <span>0</span><span>50</span><span>100</span><span>150</span><span>200</span><span>300+</span>
+                    </div>
+                  </div>
+                  <div class="source-attribution-bar">
+                    <span>Source: <strong id="overviewSourceAttr">—</strong></span>
+                    <span>Freshness: <strong id="overviewFreshness">—</strong></span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="card command-map-card">
+                <div class="card-header" style="margin-bottom:0;">
+                  <div>
+                    <h2 class="card-title">Basin Spatial Map &amp; Hotspots</h2>
+                    <span class="card-sub" id="commandMapSub">Live station pins &amp; wind dispersion corridor</span>
+                  </div>
+                  <button class="btn btn-secondary btn-sm" id="expandMapBtn">
+                    <i data-lucide="maximize-2"></i><span>Geo View</span>
+                  </button>
+                </div>
+                <div class="command-map-frame">
+                  <div id="commandMiniMap" class="command-mini-map"></div>
+                  <div class="command-map-hud">
+                    <span id="commandMapHudStation">Stations loaded</span>
+                    <span class="mono-num" id="commandMapHudWind">Wind: —</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Pollutant Intelligence Strip -->
+            <div class="section-title-row">
+              <div>
+                <h2 class="block-heading">Pollutant Intelligence (Physical Concentrations)</h2>
+                <span class="card-sub">Measured mass/gas concentrations (µg/m³, ppb, ppm) — distinct from the composite AQI index above</span>
+              </div>
+              <button class="link-btn" data-target="monitoring">Deep-Dive Live Intelligence &rsaquo;</button>
+            </div>
+            <div class="pollutants-quick-grid" id="quickPollutantsGrid"></div>
+
+            <!-- 3-Column Bento: Weather + Insights + Alerts -->
+            <div class="command-trio-grid">
+              <div class="card">
+                <div class="card-header">
+                  <div>
+                    <h2 class="card-title">Weather &amp; Dispersion</h2>
+                    <span class="card-sub" id="weatherConditionSub">Local atmospheric context</span>
+                  </div>
+                  <i data-lucide="cloud-sun" class="text-muted"></i>
+                </div>
+                <div class="weather-metrics-grid">
+                  <div class="weather-item"><i data-lucide="thermometer" class="weather-item-icon"></i><div><span class="weather-label">Temperature</span><strong class="weather-val" id="weatherTemp">—</strong></div></div>
+                  <div class="weather-item"><i data-lucide="droplets" class="weather-item-icon"></i><div><span class="weather-label">Humidity</span><strong class="weather-val" id="weatherHumidity">—</strong></div></div>
+                  <div class="weather-item"><i data-lucide="wind" class="weather-item-icon"></i><div><span class="weather-label">Wind</span><strong class="weather-val" id="weatherWind">—</strong></div></div>
+                  <div class="weather-item"><i data-lucide="gauge" class="weather-item-icon"></i><div><span class="weather-label">Pressure</span><strong class="weather-val" id="weatherPressure">—</strong></div></div>
+                  <div class="weather-item"><i data-lucide="sun" class="weather-item-icon"></i><div><span class="weather-label">UV Index</span><strong class="weather-val" id="weatherUv">—</strong></div></div>
+                  <div class="weather-item"><i data-lucide="eye" class="weather-item-icon"></i><div><span class="weather-label">Visibility</span><strong class="weather-val" id="weatherVisibility">—</strong></div></div>
+                </div>
+                <div class="weather-dispersion-note" id="weatherDispersionNote">
+                  Weather influences pollutant dispersion (wind dilutes emissions; calm inversions trap them), though weather alone does not determine AQI.
+                </div>
+              </div>
+
+              <div class="card">
+                <div class="card-header">
+                  <div>
+                    <h2 class="card-title">Environmental Insights</h2>
+                    <span class="card-sub">Data-grounded interpretation &amp; hotspots</span>
+                  </div>
+                  <button class="link-btn" id="askCopilotInsightBtn">Ask Copilot &rsaquo;</button>
+                </div>
+                <div class="insights-list" id="environmentalInsightsList"></div>
+              </div>
+
+              <div class="card">
+                <div class="card-header">
+                  <div>
+                    <h2 class="card-title">Alert Centre</h2>
+                    <span class="card-sub">Measured warnings vs forecast &amp; system alerts</span>
+                  </div>
+                  <span class="badge-subtle mono-num" id="alertThresholdBadge">AQI &gt; 100</span>
+                </div>
+                <div class="alerts-feed" id="commandAlertsFeed"></div>
+              </div>
+            </div>
+
+            <!-- Practical Everyday Precautions -->
+            <div class="section-title-row">
+              <h2 class="block-heading">Practical Everyday Precautions</h2>
+              <button class="link-btn" data-target="health">Family Wellness Guide &rsaquo;</button>
+            </div>
+            <div class="recommendation-cards-row">
+              <div class="rec-card" id="recOutdoor"><div class="rec-icon good"><i data-lucide="activity"></i></div><div><span class="rec-type">Outdoor Activity</span><strong class="rec-status" id="recOutdoorStatus">—</strong><p class="rec-desc" id="recOutdoorDesc"></p></div></div>
+              <div class="rec-card" id="recVentilation"><div class="rec-icon good"><i data-lucide="home"></i></div><div><span class="rec-type">Ventilation</span><strong class="rec-status" id="recVentStatus">—</strong><p class="rec-desc" id="recVentDesc"></p></div></div>
+              <div class="rec-card" id="recSensitive"><div class="rec-icon neutral"><i data-lucide="heart-pulse"></i></div><div><span class="rec-type">Sensitive Groups</span><strong class="rec-status" id="recSensStatus">—</strong><p class="rec-desc" id="recSensDesc"></p></div></div>
+              <div class="rec-card" id="recMask"><div class="rec-icon good"><i data-lucide="shield"></i></div><div><span class="rec-type">Mask Awareness</span><strong class="rec-status" id="recMaskStatus">—</strong><p class="rec-desc" id="recMaskDesc"></p></div></div>
+            </div>
+          </section>
+
+          <!-- 2. LIVE AIR INTELLIGENCE -->
+          <section id="section-monitoring" class="view-section">
+            <div class="section-header">
+              <div>
+                <h1 class="page-title">Live Air Intelligence</h1>
+                <p class="page-subtitle">Granular telemetry across 6 criteria pollutants with WHO 2021 benchmarks and sub-index breakdown</p>
+              </div>
+              <div class="header-actions">
+                <span class="data-mode-pill demo" id="monitoringDataModePill">DEMO DATA</span>
+                <span class="badge-subtle mono-num" id="monitoringTimestampBadge">—</span>
+              </div>
+            </div>
+            <div class="pollutants-detail-grid" id="pollutantsDetailGrid"></div>
+
+            <div class="card mt-24">
+              <div class="card-header">
+                <div>
+                  <h2 class="card-title">Reference Guidelines &amp; Concentration vs AQI</h2>
+                  <span class="card-sub">World Health Organization (WHO) 2021 Global Air Quality Guidelines vs US EPA Standards</span>
+                </div>
+              </div>
+              <div class="table-responsive">
+                <table class="data-table">
+                  <thead>
+                    <tr><th>Pollutant</th><th>Averaging Window</th><th>WHO 2021 Guideline</th><th>US EPA Reference</th><th>General Health Context</th></tr>
+                  </thead>
+                  <tbody>
+                    <tr><td><strong>PM2.5</strong> (Fine Particles)</td><td>24-hour mean</td><td class="mono-num">15 µg/m³</td><td class="mono-num">35 µg/m³</td><td>Fine particles ≤2.5 µm that reach deep alveolar lung tissue</td></tr>
+                    <tr><td><strong>PM10</strong> (Coarse Dust)</td><td>24-hour mean</td><td class="mono-num">45 µg/m³</td><td class="mono-num">150 µg/m³</td><td>Coarse inhalable dust causing upper airway irritation</td></tr>
+                    <tr><td><strong>NO₂</strong> (Nitrogen Dioxide)</td><td>24-hour / 1h</td><td class="mono-num">25 µg/m³ (24h)</td><td class="mono-num">100 ppb (1h)</td><td>Combustion gas linked to airway inflammation</td></tr>
+                    <tr><td><strong>SO₂</strong> (Sulfur Dioxide)</td><td>24-hour / 1h</td><td class="mono-num">40 µg/m³ (24h)</td><td class="mono-num">75 ppb (1h)</td><td>Industrial combustion gas causing bronchial constriction</td></tr>
+                    <tr><td><strong>CO</strong> (Carbon Monoxide)</td><td>24-hour / 8h</td><td class="mono-num">4 mg/m³ (24h)</td><td class="mono-num">9 ppm (8h)</td><td>Reduces oxygen transport capacity in blood</td></tr>
+                    <tr><td><strong>O₃</strong> (Ground Ozone)</td><td>8-hour peak</td><td class="mono-num">100 µg/m³</td><td class="mono-num">70 ppb</td><td>Photochemical oxidant irritating respiratory lining</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+
+          <!-- 3. GEO INTELLIGENCE -->
+          <section id="section-map-view" class="view-section">
+            <div class="section-header">
+              <div>
+                <h1 class="page-title">Geo Intelligence</h1>
+                <p class="page-subtitle">Interactive air-quality map with station telemetry, hotspot detection, and dispersion radius estimates</p>
+              </div>
+              <div class="map-toolbar">
+                <div class="filter-pill-group" id="mapFilterGroup">
+                  <button class="filter-pill active" data-map-filter="all">All</button>
+                  <button class="filter-pill" data-map-filter="good">Good (0–50)</button>
+                  <button class="filter-pill" data-map-filter="moderate">Moderate (51–100)</button>
+                  <button class="filter-pill" data-map-filter="sensitive">Elevated (101+)</button>
+                  <button class="filter-pill" data-map-filter="unavailable">Offline</button>
+                </div>
+                <div class="layer-selector">
+                  <label class="checkbox-label"><input type="checkbox" id="toggleWindLayer" checked><span>Wind Vector</span></label>
+                  <label class="checkbox-label"><input type="checkbox" id="toggleCoverageRadius" checked><span>Estimated Radius</span></label>
+                </div>
+              </div>
+            </div>
+
+            <div class="map-layout-grid">
+              <div class="map-wrapper card">
+                <div id="leafletMap" class="leaflet-container-custom"></div>
+                <div class="wind-overlay-badge" id="mapWindBadge">
+                  <i data-lucide="navigation"></i><span class="mono-num" id="mapWindText">Wind: —</span>
+                </div>
+                <div class="map-legend-overlay">
+                  <span class="legend-title">Station AQI</span>
+                  <div class="legend-items">
+                    <div class="legend-item"><span class="legend-dot good"></span> 0–50 Good</div>
+                    <div class="legend-item"><span class="legend-dot moderate"></span> 51–100 Moderate</div>
+                    <div class="legend-item"><span class="legend-dot sensitive"></span> 101–150 Sensitive</div>
+                    <div class="legend-item"><span class="legend-dot unhealthy"></span> 151+ Unhealthy</div>
+                    <div class="legend-item"><span class="legend-dot unavailable"></span> Offline / Unavailable</div>
+                  </div>
+                </div>
+                <button class="map-reset-btn" id="mapResetViewBtn" title="Center map on selected city" aria-label="Center map"><i data-lucide="crosshair"></i></button>
+              </div>
+
+              <div class="card" id="stationDetailPane">
+                <div class="card-header">
+                  <div>
+                    <h2 class="card-title" id="selectedStationName">Select a Station</h2>
+                    <span class="card-sub" id="selectedStationId">—</span>
+                  </div>
+                  <span class="aqi-badge status-good" id="selectedStationAqiBadge">—</span>
+                </div>
+                <div class="station-meta-block">
+                  <div class="station-meta-row"><span class="meta-title"><i data-lucide="map-pin"></i> Coordinates</span><span class="meta-val mono-num" id="selectedStationCoords">—</span></div>
+                  <div class="station-meta-row"><span class="meta-title"><i data-lucide="cpu"></i> Hardware</span><span class="meta-val" id="selectedStationHardware">—</span></div>
+                  <div class="station-meta-row"><span class="meta-title"><i data-lucide="clock"></i> Last Updated</span><span class="meta-val mono-num" id="selectedStationUpdated">—</span></div>
+                  <div class="station-meta-row"><span class="meta-title"><i data-lucide="activity"></i> Status</span><span class="meta-val" id="selectedStationStatus">—</span></div>
+                </div>
+                <h3 class="card-title mt-16" style="font-size:13.5px;">Measured Station Channels</h3>
+                <div class="station-metrics-list mt-12" id="stationMetricsList"></div>
+                <div class="notice-callout info-callout mt-16">
+                  <strong>Estimation Notice:</strong>
+                  <span>Coverage rings represent an illustrative 2.4 km station vicinity estimate—not interpolated area-wide measurements.</span>
+                </div>
+                <button class="btn btn-secondary w-full mt-16" id="stationDeepAnalysisBtn">
+                  <i data-lucide="bar-chart-2"></i> Open Predictive Analytics
+                </button>
+              </div>
+            </div>
+          </section>
+
+          <!-- 4. MONITORING STATIONS -->
+          <section id="section-stations" class="view-section">
+            <div class="section-header">
+              <div>
+                <h1 class="page-title">Monitoring Stations</h1>
+                <p class="page-subtitle">Searchable urban sensor network with coordinates, status, pollutant breakdown, and unavailable-data handling</p>
+              </div>
+              <div class="header-actions">
+                <span class="data-mode-pill demo" id="stationsDataModePill">DEMO DATA</span>
+                <span class="badge-subtle mono-num" id="stationsCountBadge">0 Stations</span>
+              </div>
+            </div>
+
+            <div class="stations-filter-bar">
+              <input type="text" id="stationSearchInput" class="form-input" placeholder="Filter by station name, ID, or hardware..." aria-label="Filter monitoring stations">
+              <select id="stationCityFilter" class="form-select" aria-label="Filter by city">
+                <option value="all">All Cities</option>
+                <option value="current">Current City Only</option>
+              </select>
+              <select id="stationStatusFilter" class="form-select" aria-label="Filter by station status">
+                <option value="all">All Statuses</option>
+                <option value="Online">Online</option>
+                <option value="Stale">Stale</option>
+                <option value="Offline">Offline / Unavailable</option>
+              </select>
+            </div>
+
+            <div class="stations-grid" id="stationsDirectoryGrid"></div>
+          </section>
+
+          <!-- 5. PREDICTIVE ANALYTICS -->
+          <section id="section-analytics" class="view-section">
+            <div class="section-header">
+              <div>
+                <h1 class="page-title">Predictive Analytics</h1>
+                <p class="page-subtitle" id="analyticsSubtitle">Historical observations strictly separated from forecast projections</p>
+              </div>
+              <div class="timeframe-selector" id="analyticsTimeframe">
+                <button class="timeframe-btn active" data-range="24h">24 Hours</button>
+                <button class="timeframe-btn" data-range="7d">7 Days</button>
+                <button class="timeframe-btn" data-range="30d">30 Days</button>
+              </div>
+            </div>
+
+            <div class="analytics-kpi-row">
+              <div class="kpi-card card"><span class="kpi-title">Observed Period Mean AQI</span><div class="kpi-val-row"><strong class="kpi-val" id="kpiAvgAqi">—</strong><span class="data-mode-pill historical" id="kpiHistPill">HISTORICAL</span></div><span class="kpi-caption" id="kpiAvgCaption">—</span></div>
+              <div class="kpi-card card"><span class="kpi-title">Peak PM2.5 Observed</span><div class="kpi-val-row"><strong class="kpi-val" id="kpiPeakPm25">—</strong><span class="badge-subtle">µg/m³</span></div><span class="kpi-caption" id="kpiPmCaption">—</span></div>
+              <div class="kpi-card card"><span class="kpi-title">24h Forecast Peak</span><div class="kpi-val-row"><strong class="kpi-val" id="kpiForecastPeak">—</strong><span class="data-mode-pill forecast" id="kpiFcPill">FORECAST</span></div><span class="kpi-caption" id="kpiFcCaption">—</span></div>
+              <div class="kpi-card card"><span class="kpi-title">Primary Emission Driver</span><div class="kpi-val-row"><strong class="kpi-val" id="kpiPrimaryEmission">—</strong></div><span class="kpi-caption" id="kpiDriverCaption">—</span></div>
+            </div>
+
+            <div class="charts-grid mt-24">
+              <div class="card chart-card">
+                <div class="card-header">
+                  <div><h2 class="card-title">Historical AQI Trend (Observed)</h2><span class="card-sub" id="histChartSource">—</span></div>
+                  <span class="data-mode-pill historical">HISTORICAL</span>
+                </div>
+                <div class="chart-canvas-container"><canvas id="historicalAqiChart"></canvas></div>
+              </div>
+
+              <div class="card chart-card">
+                <div class="card-header">
+                  <div><h2 class="card-title">24-Hour AQI Forecast &amp; Uncertainty Band</h2><span class="card-sub" id="forecastChartSource">—</span></div>
+                  <span class="data-mode-pill forecast" id="forecastModePill">DEMO FORECAST</span>
+                </div>
+                <div class="chart-canvas-container"><canvas id="forecastAqiChart"></canvas></div>
+                <div class="forecast-disclosure-box" id="forecastDisclosureBox">—</div>
+              </div>
+
+              <div class="card chart-card">
+                <div class="card-header">
+                  <div><h2 class="card-title">PM2.5 vs PM10 Concentration Trend</h2><span class="card-sub">Particulate mass concentrations (µg/m³)</span></div>
+                  <span class="data-mode-pill historical">OBSERVED</span>
+                </div>
+                <div class="chart-canvas-container"><canvas id="pmTrendChart"></canvas></div>
+              </div>
+
+              <div class="card chart-card">
+                <div class="card-header">
+                  <div><h2 class="card-title">Diurnal PM2.5 Pattern</h2><span class="card-sub">Typical 24-hour particulate variation (µg/m³)</span></div>
+                  <span class="badge-subtle">Diurnal Cycle</span>
+                </div>
+                <div class="chart-canvas-container"><canvas id="diurnalCycleChart"></canvas></div>
+              </div>
+            </div>
+          </section>
+
+          <!-- 6. AI AIR COPILOT -->
+          <section id="section-assistant" class="view-section">
+            <div class="section-header">
+              <div>
+                <h1 class="page-title">AI Air Copilot</h1>
+                <p class="page-subtitle">Natural conversational AI with grounded urban air-quality intelligence</p>
+              </div>
+              <div class="header-actions">
+                <span class="assistant-context-pill"><i data-lucide="map-pin"></i><span id="aiContextCity">Context: New York</span></span>
+                <span class="data-mode-pill demo" id="copilotEngineBadge">DEMO AI MODE</span>
+                <button class="btn btn-secondary btn-sm" id="clearChatHistoryBtn"><i data-lucide="trash-2"></i> Clear</button>
+              </div>
+            </div>
+
+            <div class="chat-container card">
+              <div class="chat-mode-banner hidden" id="chatModeBanner">
+                <i data-lucide="info"></i>
+                <span id="chatModeBannerText">Checking AI Copilot backend status...</span>
+              </div>
+              <div class="chat-history" id="chatHistory" role="log" aria-live="polite"></div>
+
+              <div class="chat-suggestions-wrap" id="chatSuggestionsWrap">
+                <span class="suggestions-label">Try asking:</span>
+                <div class="suggestions-scroller">
+                  <button class="suggestion-chip" data-prompt="Explain Python.">Explain Python</button>
+                  <button class="suggestion-chip" data-prompt="Why is the AQI at its current level today?">Why is the AQI at this level?</button>
+                  <button class="suggestion-chip" data-prompt="What does PM2.5 mean?">What does PM2.5 mean?</button>
+                  <button class="suggestion-chip" data-prompt="Compare Pune and Mumbai.">Compare Pune &amp; Mumbai</button>
+                  <button class="suggestion-chip" data-prompt="Explain the latest air-quality trend.">Explain latest trend</button>
+                  <button class="suggestion-chip" data-prompt="What precautions should I consider today?">Precautions for today</button>
+                  <button class="suggestion-chip" data-prompt="Explain this with an example.">Explain with an example</button>
+                </div>
+              </div>
+
+              <div class="typing-indicator hidden" id="typingIndicator">
+                <div class="message-avatar"><i data-lucide="sparkles"></i></div>
+                <div class="typing-bubble"><span class="dot"></span><span class="dot"></span><span class="dot"></span></div>
+              </div>
+
+              <form class="chat-input-area" id="chatForm">
+                <div class="input-wrap">
+                  <textarea class="chat-textarea" id="chatInput" rows="1" placeholder="Ask anything — air quality, city comparisons, pollutants, or general questions..."></textarea>
+                  <button type="submit" class="btn btn-primary send-btn" id="sendBtn" aria-label="Send message"><i data-lucide="send"></i></button>
+                </div>
+                <div class="chat-input-footer">
+                  <span>Press Enter to send • Shift+Enter for new line</span>
+                  <span>Informational only — does not diagnose, treat, or replace clinical care.</span>
+                </div>
+              </form>
+            </div>
+          </section>
+
+          <!-- 7. CITY COMPARISON -->
+          <section id="section-comparison" class="view-section">
+            <div class="section-header">
+              <div>
+                <h1 class="page-title">City Comparison</h1>
+                <p class="page-subtitle">Cross-city AQI and pollutant comparison normalized under a single compatible standard</p>
+              </div>
+              <div class="compare-selectors-row">
+                <div class="compare-select-wrap"><span class="compare-label">City 1:</span><select id="compareCity1" class="city-select"></select></div>
+                <span class="compare-vs">vs</span>
+                <div class="compare-select-wrap"><span class="compare-label">City 2:</span><select id="compareCity2" class="city-select"></select></div>
+                <span class="compare-vs">vs</span>
+                <div class="compare-select-wrap"><span class="compare-label">City 3:</span><select id="compareCity3" class="city-select"></select></div>
+              </div>
+            </div>
+
+            <div class="notice-callout hidden" id="comparisonWarningBox" style="margin-bottom: 16px;"></div>
+            <div class="comparison-cards-grid" id="comparisonCardsDeck"></div>
+
+            <div class="card mt-24">
+              <div class="card-header">
+                <div><h2 class="card-title">Multi-Pollutant Concentration Profile</h2><span class="card-sub" id="comparisonChartSub">Normalized comparison across cities</span></div>
+              </div>
+              <div class="chart-canvas-container-radar"><canvas id="comparisonChartCanvas"></canvas></div>
+            </div>
+
+            <div class="card mt-24">
+              <div class="card-header">
+                <div><h2 class="card-title">Detailed Comparison Matrix</h2><span class="card-sub">Includes data source, standard, and measurement timestamps for comparability</span></div>
+              </div>
+              <div class="table-responsive"><table class="data-table" id="comparisonTable"></table></div>
+            </div>
+          </section>
+
+          <!-- 8. FAMILY WELLNESS -->
+          <section id="section-health" class="view-section">
+            <div class="section-header">
+              <div>
+                <h1 class="page-title">Family Wellness</h1>
+                <p class="page-subtitle">Non-diagnostic environmental awareness, outdoor planning, and pollutant exposure explanations</p>
+              </div>
+              <span class="data-mode-pill demo" id="healthDataModePill">DEMO DATA</span>
+            </div>
+
+            <div class="notice-callout info-callout" style="margin-bottom: 16px;">
+              <strong>Educational Awareness Only:</strong>
+              <span>AeroPulse provides general environmental precautions based on ambient AQI. It does not diagnose, treat, or prevent medical conditions.</span>
+            </div>
+
+            <div id="familyPollutionAlertBanner" class="notice-callout hidden" style="margin-bottom: 16px;"></div>
+
+            <div class="demo-tabs" id="healthDemoTabs">
+              <button class="demo-tab active" data-tab="general"><i data-lucide="users"></i><span>General Public</span></button>
+              <button class="demo-tab" data-tab="children"><i data-lucide="baby"></i><span>Children &amp; Schools</span></button>
+              <button class="demo-tab" data-tab="elderly"><i data-lucide="heart"></i><span>Older Adults</span></button>
+              <button class="demo-tab" data-tab="asthma"><i data-lucide="activity"></i><span>Sensitive Airways</span></button>
+              <button class="demo-tab" data-tab="athletes"><i data-lucide="zap"></i><span>Outdoor Exercisers</span></button>
+            </div>
+
+            <div class="card" id="healthProfileCard"></div>
+
+            <div class="health-pillars-grid mt-24">
+              <div class="card">
+                <div class="card-header"><div><h2 class="card-title">Understanding Exposure</h2><span class="card-sub">How particle size affects everyday risk</span></div></div>
+                <div class="pillar-tips-list">
+                  <div class="tip-item"><div class="tip-num">1</div><div class="tip-details"><strong>PM2.5 vs PM10</strong><p>PM10 dust settles mostly in upper airways; PM2.5 is tiny enough to travel deeper into lungs.</p></div></div>
+                  <div class="tip-item"><div class="tip-num">2</div><div class="tip-details"><strong>Breathing Rate Matters</strong><p>Vigorous running increases air intake volume significantly, raising total inhaled dose.</p></div></div>
+                  <div class="tip-item"><div class="tip-num">3</div><div class="tip-details"><strong>Distance from Traffic</strong><p>NO₂ and ultrafine exhaust drop sharply even 100–200 meters away from busy arterial roads.</p></div></div>
+                </div>
+              </div>
+              <div class="card">
+                <div class="card-header"><div><h2 class="card-title">Outdoor Activity Timing</h2><span class="card-sub">Practical daily scheduling</span></div></div>
+                <div class="pillar-tips-list">
+                  <div class="tip-item"><div class="tip-num">1</div><div class="tip-details"><strong>Watch Morning Inversions</strong><p>Cool, calm mornings can trap overnight emissions close to the ground until mid-morning warmth lifts them.</p></div></div>
+                  <div class="tip-item"><div class="tip-num">2</div><div class="tip-details"><strong>Afternoon Ozone Window</strong><p>On sunny hot days, ground-level ozone often peaks in mid-to-late afternoon.</p></div></div>
+                  <div class="tip-item"><div class="tip-num">3</div><div class="tip-details"><strong>Prefer Parks &amp; Side Streets</strong><p>Choose tree-lined paths away from idling intersections for family walks.</p></div></div>
+                </div>
+              </div>
+              <div class="card">
+                <div class="card-header"><div><h2 class="card-title">Community Awareness</h2><span class="card-sub">Low-emission everyday habits</span></div></div>
+                <div class="pillar-tips-list">
+                  <div class="tip-item"><div class="tip-num">1</div><div class="tip-details"><strong>Stop Engine Idling</strong><p>Turning off engines during school pickups prevents concentrated street-level exhaust near children.</p></div></div>
+                  <div class="tip-item"><div class="tip-num">2</div><div class="tip-details"><strong>Avoid Open Waste Burning</strong><p>Burning dry leaves or trash creates sharp local spikes in PM2.5 and carbon monoxide.</p></div></div>
+                  <div class="tip-item"><div class="tip-num">3</div><div class="tip-details"><strong>Check Local Bulletins</strong><p>Compare neighborhood station differences before planning long outdoor school events.</p></div></div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- 9. INDOOR AIR ADVISOR -->
+          <section id="section-indoor" class="view-section">
+            <div class="section-header">
+              <div>
+                <h1 class="page-title">Indoor Air Advisor</h1>
+                <p class="page-subtitle">Educational guidance on indoor sources, ventilation timing, and outdoor AQI context</p>
+              </div>
+              <span class="badge-subtle">Educational Advisory • No Connected Indoor Sensor</span>
+            </div>
+
+            <div class="notice-callout" style="margin-bottom: 18px;">
+              <strong><i data-lucide="alert-circle"></i> Indoor Measurement Disclosure:</strong>
+              <span>AeroPulse tracks outdoor monitoring stations only and does NOT measure your indoor air quality unless an actual indoor sensor is integrated.</span>
+            </div>
+
+            <div class="card" id="indoorContextCard"></div>
+
+            <div class="indoor-grid mt-24">
+              <div class="card">
+                <div class="card-header"><div><h2 class="card-title">Common Indoor Sources</h2><span class="card-sub">Everyday contributors to indoor particulates &amp; gases</span></div></div>
+                <div class="pillar-tips-list">
+                  <div class="tip-item"><div class="tip-num">1</div><div class="tip-details"><strong>High-Heat Cooking &amp; Gas Stoves</strong><p>Frying, charring, and unvented gas burners generate PM2.5 and NO₂ spikes indoors.</p></div></div>
+                  <div class="tip-item"><div class="tip-num">2</div><div class="tip-details"><strong>Incense, Mosquito Coils &amp; Candles</strong><p>Combustion indoors releases concentrated fine soot in enclosed rooms.</p></div></div>
+                  <div class="tip-item"><div class="tip-num">3</div><div class="tip-details"><strong>Cleaning Sprays &amp; Fresh Paint</strong><p>Solvents and scented aerosols release volatile organic compounds (VOCs).</p></div></div>
+                </div>
+              </div>
+
+              <div class="card">
+                <div class="card-header"><div><h2 class="card-title">Ventilation Guidance</h2><span class="card-sub">Balancing outdoor air quality &amp; indoor CO₂</span></div></div>
+                <div class="pillar-tips-list">
+                  <div class="tip-item"><div class="tip-num">1</div><div class="tip-details"><strong>When Outdoor AQI ≤ 50</strong><p>Cross-ventilate by opening opposite windows to flush indoor CO₂, moisture, and cooking fumes.</p></div></div>
+                  <div class="tip-item"><div class="tip-num">2</div><div class="tip-details"><strong>When Outdoor AQI 51–100</strong><p>Prefer brief midday ventilation when breezes are active and away from rush-hour traffic.</p></div></div>
+                  <div class="tip-item"><div class="tip-num">3</div><div class="tip-details"><strong>When Outdoor AQI &gt; 100</strong><p>Keep exterior windows closed during peak haze; run kitchen exhaust hoods while cooking.</p></div></div>
+                </div>
+              </div>
+
+              <div class="card">
+                <div class="card-header"><div><h2 class="card-title">Practical Reduction Steps</h2><span class="card-sub">Simple, accessible home practices</span></div></div>
+                <div class="pillar-tips-list">
+                  <div class="tip-item"><div class="tip-num">1</div><div class="tip-details"><strong>True HEPA Filtration (H13)</strong><p>If using an air purifier, match its Clean Air Delivery Rate (CADR) to bedroom square footage.</p></div></div>
+                  <div class="tip-item"><div class="tip-num">2</div><div class="tip-details"><strong>Damp Mopping Over Dry Sweeping</strong><p>Wet mopping or HEPA vacuuming captures settled dust rather than resuspending it into the air.</p></div></div>
+                  <div class="tip-item"><div class="tip-num">3</div><div class="tip-details"><strong>Control Indoor Humidity (40–55%)</strong><p>Adequate bathroom/kitchen exhaust prevents dampness and mold spore accumulation.</p></div></div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- 10. SETTINGS -->
+          <section id="section-settings" class="view-section">
+            <div class="section-header">
+              <div>
+                <h1 class="page-title">Settings</h1>
+                <p class="page-subtitle">Personalize AQI standards, regional units, alert notifications, AI Copilot preferences, and data exports</p>
+              </div>
+            </div>
+
+            <div class="settings-grid">
+              <!-- Card 1: General Preferences -->
+              <div class="card settings-card">
+                <div class="card-header">
+                  <div>
+                    <h2 class="card-title"><i data-lucide="sliders-horizontal" class="settings-card-icon"></i> General Preferences</h2>
+                    <span class="card-sub">Default monitoring region, temperature units, and visual appearance</span>
+                  </div>
+                </div>
+
+                <div class="settings-form-group">
+                  <label class="form-label" for="defaultCitySelect">Default City Basin</label>
+                  <select id="defaultCitySelect" class="form-select"></select>
+                  <span class="form-caption">Selects your primary urban air basin on load and switches active telemetry.</span>
+                </div>
+
+                <div class="settings-form-group">
+                  <label class="form-label" for="dataSourceModeSelect">Telemetry Data Source</label>
+                  <select id="dataSourceModeSelect" class="form-select">
+                    <option value="flask-demo">Flask Backend (Demo Baseline)</option>
+                    <option value="flask-live">Flask Backend (Live Open-Meteo)</option>
+                    <option value="demo">Local Demo Mode (Offline)</option>
+                  </select>
+                  <span class="form-caption" id="dataSourceModeCaption">Routes telemetry through the Flask REST API using curated demo or live Open-Meteo data.</span>
+                </div>
+
+                <div class="settings-form-group">
+                  <label class="form-label">Temperature Scale</label>
+                  <div class="radio-pill-group">
+                    <label class="radio-pill"><input type="radio" name="tempUnit" value="celsius" checked><span>Celsius (°C)</span></label>
+                    <label class="radio-pill"><input type="radio" name="tempUnit" value="fahrenheit"><span>Fahrenheit (°F)</span></label>
+                  </div>
+                </div>
+
+                <div class="settings-form-group mb-0">
+                  <label class="form-label">Appearance Theme</label>
+                  <div class="radio-pill-group">
+                    <label class="radio-pill"><input type="radio" name="settingsTheme" value="dark" checked><span>Dark Mode</span></label>
+                    <label class="radio-pill"><input type="radio" name="settingsTheme" value="light"><span>Light Mode</span></label>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Card 2: AQI Standard & Notifications -->
+              <div class="card settings-card">
+                <div class="card-header">
+                  <div>
+                    <h2 class="card-title"><i data-lucide="bell-ring" class="settings-card-icon"></i> AQI Standard &amp; Notifications</h2>
+                    <span class="card-sub">Control global index formulas and threshold alert behavior</span>
+                  </div>
+                </div>
+
+                <div class="settings-form-group">
+                  <label class="form-label" for="aqiStandardSelect">AQI Calculation Standard</label>
+                  <select id="aqiStandardSelect" class="form-select">
+                    <option value="epa" selected>US EPA AQI (0–500)</option>
+                    <option value="in">India CPCB NAQI (0–500)</option>
+                    <option value="eu">European CAQI (0–100+)</option>
+                    <option value="who">WHO 2021 Guideline Ratio (50 = WHO Limit)</option>
+                  </select>
+                  <span class="form-caption" id="standardLimitationCaption">US EPA piecewise linear breakpoints applied to current pollutant concentrations.</span>
+                </div>
+
+                <div class="settings-form-group">
+                  <label class="form-label" for="aqiAlertSlider">Alert Threshold <span class="mono-num" id="alertSliderVal" style="color:var(--ap-teal);">AQI &gt; 100</span></label>
+                  <input type="range" id="aqiAlertSlider" min="50" max="250" step="10" value="100" class="form-range">
+                  <span class="form-caption">Highlights warnings in Command Centre and Family Wellness when AQI exceeds this threshold.</span>
+                </div>
+
+                <div class="settings-toggle-list">
+                  <label class="setting-toggle-row" for="toastAlertsToggle">
+                    <div>
+                      <strong>Threshold Toast Alerts</strong>
+                      <span>Show a notification banner when switching to a city above your AQI threshold</span>
+                    </div>
+                    <input type="checkbox" id="toastAlertsToggle" class="ap-switch" checked>
+                  </label>
+                  <label class="setting-toggle-row" for="sensitiveAlertsToggle">
+                    <div>
+                      <strong>Sensitive Group Advisories</strong>
+                      <span>Include respiratory &amp; family caution badges on active alert feeds</span>
+                    </div>
+                    <input type="checkbox" id="sensitiveAlertsToggle" class="ap-switch" checked>
+                  </label>
+                </div>
+              </div>
+
+              <!-- Card 3: AI Copilot & Privacy -->
+              <div class="card settings-card">
+                <div class="card-header">
+                  <div>
+                    <h2 class="card-title"><i data-lucide="sparkles" class="settings-card-icon"></i> AI Copilot &amp; Privacy</h2>
+                    <span class="card-sub">Manage conversational interface behavior and local session data</span>
+                  </div>
+                </div>
+
+                <div class="settings-toggle-list">
+                  <label class="setting-toggle-row" for="showSuggestionsToggle">
+                    <div>
+                      <strong>Show Quick Prompt Suggestions</strong>
+                      <span>Display starter question chips above the AI Air Copilot composer</span>
+                    </div>
+                    <input type="checkbox" id="showSuggestionsToggle" class="ap-switch" checked>
+                  </label>
+                  <label class="setting-toggle-row" for="saveChatSessionToggle">
+                    <div>
+                      <strong>Remember Session Conversation</strong>
+                      <span>Keep your current Copilot thread in browser storage across refreshes</span>
+                    </div>
+                    <input type="checkbox" id="saveChatSessionToggle" class="ap-switch">
+                  </label>
+                </div>
+
+                <div class="settings-form-group mt-16 mb-0">
+                  <label class="form-label">Conversation Data</label>
+                  <div class="export-btns-row">
+                    <button type="button" class="btn btn-secondary" id="clearStoredChatBtn"><i data-lucide="eraser"></i> Clear Copilot History</button>
+                  </div>
+                  <span class="form-caption">Preferences and optional chat history remain local to this browser only.</span>
+                </div>
+              </div>
+
+              <!-- Card 4: Export, Reset & About AeroPulse -->
+              <div class="card settings-card">
+                <div class="card-header">
+                  <div>
+                    <h2 class="card-title"><i data-lucide="download" class="settings-card-icon"></i> Export &amp; About AeroPulse</h2>
+                    <span class="card-sub">Download telemetry snapshots, restore defaults, or inspect methodology</span>
+                  </div>
+                </div>
+
+                <div class="settings-form-group">
+                  <label class="form-label">Export Current City Telemetry</label>
+                  <div class="export-btns-row">
+                    <button type="button" class="btn btn-secondary" id="exportJsonBtn"><i data-lucide="download"></i> Export JSON</button>
+                    <button type="button" class="btn btn-secondary" id="exportCsvBtn"><i data-lucide="file-spreadsheet"></i> Export CSV</button>
+                  </div>
+                </div>
+
+                <div class="settings-form-group">
+                  <label class="form-label">Restore Defaults</label>
+                  <button type="button" class="btn btn-danger-subtle" id="resetPreferencesBtn"><i data-lucide="rotate-ccw"></i> Reset Preferences</button>
+                </div>
+
+                <div class="about-aeropulse-box">
+                  <div class="about-meta-row"><span>Platform</span><strong>AeroPulse Urban Air Intelligence</strong></div>
+                  <div class="about-meta-row"><span>Release</span><strong>v2.0 • SaaS Suite</strong></div>
+                  <div class="about-meta-row"><span>Coverage</span><strong>22 Air Basins • 4 AQI Standards</strong></div>
+                  <button type="button" class="btn btn-secondary btn-sm mt-8" id="openTransparencyFromSettingsBtn"><i data-lucide="shield-check"></i> View Data Transparency Notice</button>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div class="toast-container" id="toastContainer" aria-live="polite"></div>
+
+  <!-- Quick Command / Orb Search Modal -->
+  <div class="modal-backdrop hidden" id="quickCommandModalBackdrop" role="dialog" aria-modal="true" aria-labelledby="quickCmdTitle">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 class="card-title" id="quickCmdTitle">Quick Command &amp; Basin Switcher</h3>
+        <button class="modal-close-btn" id="closeQuickCmdBtn" aria-label="Close command palette">&times;</button>
+      </div>
+      <div class="modal-body">
+        <input type="search" id="quickCommandInput" class="form-input" placeholder="Type a module (e.g., Copilot, Map, Stations) or city (e.g., Pune)..." aria-label="Filter views and cities">
+        <div class="quick-jump-list" id="quickJumpList"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Data Transparency Modal -->
+  <div class="modal-backdrop hidden" id="infoModalBackdrop" role="dialog" aria-modal="true" aria-labelledby="infoModalTitle">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 class="card-title" id="infoModalTitle">Data Integrity &amp; Architecture Notice</h3>
+        <button class="modal-close-btn" id="closeInfoModalBtn" aria-label="Close modal">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="notice-callout">
+          <strong>Scientific Transparency:</strong>
+          <span>AeroPulse strictly distinguishes <strong>Demo Simulation Data</strong>, <strong>Live Observations</strong>, <strong>Forecast Projections</strong>, and <strong>Unavailable Data</strong>. Missing sensor readings remain <code>Unavailable</code> and are never converted to <code>0</code>.</span>
+        </div>
+        <p><strong>AQI vs Concentration:</strong> Pollutant cards display physical concentrations (µg/m³, ppb, ppm), while the main AQI gauge computes a normalized index under the selected standard (US EPA, India NAQI, EU CAQI, or WHO Ratio).</p>
+        <p><strong>Google Cloud Readiness:</strong> Backend modules support Cloud Run deployment, Secret Manager environment injection, and Gemini API (<code>gemini-4-hydrogen</code>) when <code>GEMINI_API_KEY</code> is configured.</p>
+      </div>
+      <div class="modal-footer"><button class="btn btn-primary" id="ackInfoModalBtn">Understood</button></div>
+    </div>
+  </div>
+
+  <!-- Station Historical Modal -->
+  <div class="modal-backdrop hidden" id="stationModalBackdrop" role="dialog" aria-modal="true" aria-labelledby="stationModalTitle">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div>
+          <h3 class="card-title" id="stationModalTitle">Station Historical Telemetry</h3>
+          <span class="card-sub" id="stationModalSub">—</span>
+        </div>
+        <button class="modal-close-btn" id="closeStationModalBtn" aria-label="Close station modal">&times;</button>
+      </div>
+      <div class="modal-body" id="stationModalBody">
+        <div style="height:240px; position:relative;"><canvas id="stationHistoryChart"></canvas></div>
+        <div id="stationModalUnavailable" class="notice-callout hidden"></div>
+      </div>
+      <div class="modal-footer"><button class="btn btn-secondary" id="doneStationModalBtn">Close</button></div>
+    </div>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+  <script src="https://unpkg.com/lucide@latest"></script>
+  <script src="aqi_calc.js"></script>
+  <script src="datasets.js"></script>
+  <script src="script.js"></script>
+</body>
+</html>
