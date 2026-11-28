@@ -6,6 +6,7 @@ import re
 import time
 import threading
 from collections import deque
+from typing import Optional
 from flask import Blueprint, request, jsonify
 from config import Config
 from aqi_engine import get_standards_documentation
