@@ -414,6 +414,16 @@ class AeroPulseBackendTestCase(unittest.TestCase):
             self.assertEqual(r.status_code, 502)
             self.assertEqual(r.get_json()["error_code"], "upstream_server_error")
 
+        # Upstream deadline exceeded (504 APIError)
+        fake_client.models.generate_content.side_effect = genai_errors.APIError(
+            504, {"error": {"message": "Deadline exceeded", "status": "DEADLINE_EXCEEDED"}}
+        )
+        with patch.object(app_config.Config, "GEMINI_API_KEY", "super-secret-key"), \
+             patch("google.genai.Client", return_value=fake_client):
+            r = self.client.post("/api/assistant/chat", json={"message": "Hi"})
+            self.assertEqual(r.status_code, 504)
+            self.assertEqual(r.get_json()["error_code"], "timeout")
+
         # Unsupported model (404 / supported_actions check)
         fake_client.models.generate_content.side_effect = RuntimeError("404 model 'bad-model-x' not found")
         with patch.object(app_config.Config, "GEMINI_API_KEY", "super-secret-key"), \

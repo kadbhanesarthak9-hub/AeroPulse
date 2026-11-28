@@ -627,9 +627,18 @@ def _classify_gemini_error_details(exc: Exception) -> Dict[str, Any]:
 
     msg = str(exc)
     msg_lower = msg.lower()
+    err_type_lower = type(exc).__name__.lower()
     status_code = _extract_error_status_code(exc)
 
-    if isinstance(exc, (httpx.TimeoutException, TimeoutError)) or "timeout" in msg_lower or "timed out" in msg_lower:
+    if (
+        isinstance(exc, (httpx.TimeoutException, TimeoutError))
+        or status_code == 504
+        or "timeout" in err_type_lower
+        or "timeout" in msg_lower
+        or "timed out" in msg_lower
+        or "deadline_exceeded" in msg_lower
+        or "deadline exceeded" in msg_lower
+    ):
         return {
             "http_status": 504,
             "error_code": "timeout",
@@ -892,7 +901,7 @@ def _call_gemini_generate_content(
     cfg_kwargs: Dict[str, Any] = {
         "system_instruction": SYSTEM_INSTRUCTION,
         "temperature": 0.65,
-        "max_output_tokens": 1024,
+        "max_output_tokens": 2048,
     }
     if per_attempt_timeout is not None and per_attempt_timeout > 0:
         cfg_kwargs["http_options"] = types.HttpOptions(
