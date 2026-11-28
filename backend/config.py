@@ -24,10 +24,13 @@ class Config:
     # Neon PostgreSQL Configuration (backend-only)
     DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
     DATABASE_URL_UNPOOLED = os.environ.get("DATABASE_URL_UNPOOLED", "").strip()
-    DB_CONNECT_TIMEOUT_SECONDS = int(os.environ.get("DB_CONNECT_TIMEOUT_SECONDS", "5"))
+    DB_CONNECT_TIMEOUT_SECONDS = int(os.environ.get("DB_CONNECT_TIMEOUT_SECONDS", "12"))
+    DB_POOL_TIMEOUT_SECONDS = int(os.environ.get("DB_POOL_TIMEOUT_SECONDS", "15"))
     DB_STATEMENT_TIMEOUT_MS = int(os.environ.get("DB_STATEMENT_TIMEOUT_MS", "8000"))
-    DB_POOL_MIN_SIZE = int(os.environ.get("DB_POOL_MIN_SIZE", "1"))
-    DB_POOL_MAX_SIZE = int(os.environ.get("DB_POOL_MAX_SIZE", "5"))
+    DB_POOL_MIN_SIZE = int(os.environ.get("DB_POOL_MIN_SIZE", "0"))
+    DB_POOL_MAX_SIZE = int(os.environ.get("DB_POOL_MAX_SIZE", "4"))
+    DB_POOL_MAX_IDLE_SECONDS = int(os.environ.get("DB_POOL_MAX_IDLE_SECONDS", "120"))
+    DB_POOL_MAX_LIFETIME_SECONDS = int(os.environ.get("DB_POOL_MAX_LIFETIME_SECONDS", "1800"))
     DB_AUTO_MIGRATE = os.environ.get("DB_AUTO_MIGRATE", "false").lower() == "true"
 
     # External Provider Credentials & AI Settings (optional, backend-only)

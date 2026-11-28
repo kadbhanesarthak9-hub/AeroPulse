@@ -5,8 +5,11 @@ Degrades gracefully when DATABASE_URL is absent or PostgreSQL is unreachable.
 """
 
 import atexit
+import hashlib
+import os
 import threading
 import time
+import urllib.parse
 from contextlib import contextmanager
 from typing import Any, Dict, Iterator, Optional
 
@@ -14,6 +17,8 @@ from config import Config
 
 _POOL_LOCK = threading.Lock()
 _POOL = None
+_POOL_CONN_HASH: Optional[str] = None
+_POOL_PID: Optional[int] = None
 
 
 class DatabaseNotConfiguredError(RuntimeError):
@@ -24,13 +29,43 @@ class DatabaseUnavailableError(RuntimeError):
     """Raised when PostgreSQL cannot be reached or times out."""
 
 
+def _normalize_conninfo(raw_url: Optional[str]) -> str:
+    """Trim whitespace/accidental quotes and enforce sslmode=require for Neon hosts."""
+    cleaned = (raw_url or "").strip()
+    if len(cleaned) >= 2 and ((cleaned[0] == '"' and cleaned[-1] == '"') or (cleaned[0] == "'" and cleaned[-1] == "'")):
+        cleaned = cleaned[1:-1].strip()
+    if not cleaned:
+        return ""
+    try:
+        parsed = urllib.parse.urlparse(cleaned)
+        host = (parsed.hostname or "").lower()
+        if host.endswith(".neon.tech") and "sslmode=" not in (parsed.query or "").lower():
+            new_query = f"{parsed.query}&sslmode=require" if parsed.query else "sslmode=require"
+            cleaned = urllib.parse.urlunparse((
+                parsed.scheme,
+                parsed.netloc,
+                parsed.path,
+                parsed.params,
+                new_query,
+                parsed.fragment,
+            ))
+    except Exception:
+        pass
+    return cleaned
+
+
 def is_database_configured() -> bool:
-    return bool(Config.DATABASE_URL)
+    return bool(_normalize_conninfo(Config.DATABASE_URL))
 
 
 def _build_conn_kwargs() -> Dict[str, Any]:
+    connect_timeout = max(5, int(getattr(Config, "DB_CONNECT_TIMEOUT_SECONDS", 12)))
     return {
-        "connect_timeout": max(2, int(Config.DB_CONNECT_TIMEOUT_SECONDS)),
+        "connect_timeout": connect_timeout,
+        "keepalives": 1,
+        "keepalives_idle": 60,
+        "keepalives_interval": 10,
+        "keepalives_count": 5,
     }
 
 
@@ -43,25 +78,77 @@ def _apply_tx_timeout(conn: Any) -> None:
     )
 
 
+def _sanitize_db_error(exc: Exception) -> str:
+    """Return a non-secret summary of a DB failure without leaking hostnames or credentials."""
+    exc_name = type(exc).__name__
+    msg = str(exc).lower()
+    if "pooltimeout" in exc_name.lower() or "pooltimeout" in msg:
+        return "PoolTimeout"
+    if "authentication failed" in msg or "password" in msg or "28p01" in msg:
+        return f"{exc_name}: authentication failed"
+    if "timeout expired" in msg or "timed out" in msg:
+        return f"{exc_name}: connect timeout"
+    if "ssl" in msg or "certificate" in msg or "tls" in msg:
+        return f"{exc_name}: TLS/SSL error"
+    if "name resolution" in msg or "translate host" in msg or "could not resolve" in msg:
+        return f"{exc_name}: DNS resolution failed"
+    if "connection refused" in msg:
+        return f"{exc_name}: connection refused"
+    return exc_name
+
+
+def _close_pool_unlocked() -> None:
+    global _POOL, _POOL_CONN_HASH, _POOL_PID
+    if _POOL is not None:
+        try:
+            _POOL.close()
+        except Exception:
+            pass
+        _POOL = None
+        _POOL_CONN_HASH = None
+        _POOL_PID = None
+
+
 def init_db_pool():
-    """Initialize or return the shared psycopg ConnectionPool."""
-    global _POOL
-    if not is_database_configured():
+    """
+    Initialize or return the shared psycopg ConnectionPool tuned for Neon Serverless + Gunicorn.
+    Uses min_size=0, conservative max_size, pre-ping (check_connection), and short max_idle
+    below Neon's 5-minute scale-to-zero suspend window.
+    """
+    global _POOL, _POOL_CONN_HASH, _POOL_PID
+    conninfo = _normalize_conninfo(Config.DATABASE_URL)
+    if not conninfo:
         raise DatabaseNotConfiguredError("DATABASE_URL is not configured on the backend.")
 
+    conn_hash = hashlib.sha256(conninfo.encode("utf-8")).hexdigest()
+    current_pid = os.getpid()
+
     with _POOL_LOCK:
-        if _POOL is not None:
+        if _POOL is not None and _POOL_CONN_HASH == conn_hash and _POOL_PID == current_pid:
             return _POOL
+        if _POOL is not None:
+            _close_pool_unlocked()
+
         from psycopg.rows import dict_row
         from psycopg_pool import ConnectionPool
+
+        min_size = max(0, int(getattr(Config, "DB_POOL_MIN_SIZE", 0)))
+        max_size = max(min_size + 1, min(8, int(getattr(Config, "DB_POOL_MAX_SIZE", 4))))
+        pool_timeout = float(max(5, int(getattr(Config, "DB_POOL_TIMEOUT_SECONDS", 15))))
+        max_idle = float(max(30, int(getattr(Config, "DB_POOL_MAX_IDLE_SECONDS", 120))))
+        max_lifetime = float(max(120, int(getattr(Config, "DB_POOL_MAX_LIFETIME_SECONDS", 1800))))
 
         # Neon PgBouncer (-pooler) rejects startup `options`; transaction-local
         # statement_timeout and UTC timezone are applied via set_config(..., true).
         pool = ConnectionPool(
-            conninfo=Config.DATABASE_URL,
-            min_size=max(1, int(Config.DB_POOL_MIN_SIZE)),
-            max_size=max(2, int(Config.DB_POOL_MAX_SIZE)),
-            timeout=float(max(2, int(Config.DB_CONNECT_TIMEOUT_SECONDS))),
+            conninfo=conninfo,
+            min_size=min_size,
+            max_size=max_size,
+            timeout=pool_timeout,
+            max_idle=max_idle,
+            max_lifetime=max_lifetime,
+            reconnect_timeout=60.0,
+            check=ConnectionPool.check_connection,
             open=True,
             kwargs={
                 "autocommit": False,
@@ -70,19 +157,15 @@ def init_db_pool():
             },
         )
         _POOL = pool
+        _POOL_CONN_HASH = conn_hash
+        _POOL_PID = current_pid
         return _POOL
 
 
 def close_db_pool() -> None:
     """Safely close the shared database connection pool."""
-    global _POOL
     with _POOL_LOCK:
-        if _POOL is not None:
-            try:
-                _POOL.close()
-            except Exception:
-                pass
-            _POOL = None
+        _close_pool_unlocked()
 
 
 atexit.register(close_db_pool)
@@ -90,13 +173,13 @@ atexit.register(close_db_pool)
 
 @contextmanager
 def get_db_connection() -> Iterator[Any]:
-    """Acquire a pooled connection with transaction commit/rollback safety."""
+    """Acquire a pooled connection with transaction commit/rollback and pool return safety."""
     try:
         pool = init_db_pool()
     except DatabaseNotConfiguredError:
         raise
     except Exception as exc:
-        raise DatabaseUnavailableError(f"Database pool initialization failed ({type(exc).__name__}).") from exc
+        raise DatabaseUnavailableError(f"Database pool initialization failed ({_sanitize_db_error(exc)}).") from exc
 
     try:
         with pool.connection() as conn:
@@ -107,9 +190,14 @@ def get_db_connection() -> Iterator[Any]:
         raise
     except Exception as exc:
         from psycopg import Error as PsycopgError
+        from psycopg_pool import PoolTimeout
+
+        if isinstance(exc, PoolTimeout):
+            close_db_pool()
+            raise DatabaseUnavailableError("Database connection pool timed out (PoolTimeout).") from exc
         if isinstance(exc, PsycopgError):
             raise
-        raise DatabaseUnavailableError(f"Database connection error ({type(exc).__name__}).") from exc
+        raise DatabaseUnavailableError(f"Database connection error ({_sanitize_db_error(exc)}).") from exc
 
 
 @contextmanager
@@ -118,7 +206,7 @@ def get_direct_connection() -> Iterator[Any]:
     Acquire a direct (unpooled) connection for schema migrations and DDL.
     Uses DATABASE_URL_UNPOOLED when configured, falling back to DATABASE_URL.
     """
-    conninfo = Config.DATABASE_URL_UNPOOLED or Config.DATABASE_URL
+    conninfo = _normalize_conninfo(Config.DATABASE_URL_UNPOOLED) or _normalize_conninfo(Config.DATABASE_URL)
     if not conninfo:
         raise DatabaseNotConfiguredError("DATABASE_URL_UNPOOLED / DATABASE_URL is not configured on the backend.")
 
@@ -133,7 +221,7 @@ def get_direct_connection() -> Iterator[Any]:
             **_build_conn_kwargs(),
         )
     except Exception as exc:
-        raise DatabaseUnavailableError(f"Direct database connection failed ({type(exc).__name__}).") from exc
+        raise DatabaseUnavailableError(f"Direct database connection failed ({_sanitize_db_error(exc)}).") from exc
 
     try:
         with conn.transaction():
@@ -144,6 +232,23 @@ def get_direct_connection() -> Iterator[Any]:
             conn.close()
         except Exception:
             pass
+
+
+def _probe_direct_error_hint() -> Optional[str]:
+    """
+    When ConnectionPool times out, attempt one bounded direct connection check to
+    surface the sanitized underlying PostgreSQL reason (e.g. auth failed vs timeout).
+    """
+    conninfo = _normalize_conninfo(Config.DATABASE_URL)
+    if not conninfo:
+        return None
+    import psycopg
+    try:
+        with psycopg.connect(conninfo=conninfo, connect_timeout=min(8, max(5, int(getattr(Config, "DB_CONNECT_TIMEOUT_SECONDS", 12))))) as conn:
+            conn.execute("SELECT 1")
+        return "PoolTimeout cleared on retry"
+    except Exception as exc:
+        return _sanitize_db_error(exc)
 
 
 def check_database_health() -> Dict[str, Any]:
@@ -190,6 +295,11 @@ def check_database_health() -> Dict[str, Any]:
         }
     except Exception as exc:
         elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        safe_err = _sanitize_db_error(exc)
+        if "PoolTimeout" in str(exc):
+            hint = _probe_direct_error_hint()
+            if hint:
+                safe_err = f"PoolTimeout ({hint})"
         return {
             "status": "configured_unavailable",
             "configured": True,
@@ -197,5 +307,5 @@ def check_database_health() -> Dict[str, Any]:
             "select_1": None,
             "latency_ms": elapsed_ms,
             "tables_present": [],
-            "error": f"Database health check failed ({type(exc).__name__}).",
+            "error": f"Database health check failed ({safe_err}).",
         }

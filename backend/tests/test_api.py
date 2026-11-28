@@ -1246,6 +1246,112 @@ class AeroPulseBackendTestCase(unittest.TestCase):
             self.assertEqual(dbh_ok.status_code, 200)
             self.assertEqual(dbh_ok.get_json()["status"], "connected")
 
+    def test_database_pool_config_cleanup_and_timeout_diagnostics(self):
+        from contextlib import contextmanager
+        from unittest.mock import MagicMock, patch
+        from psycopg_pool import ConnectionPool, PoolTimeout
+        import config as app_config
+        import database.connection as db_conn
+
+        db_conn.close_db_pool()
+        try:
+            # 1. Connection string normalization (strips quotes & ensures sslmode=require for Neon)
+            self.assertEqual(
+                db_conn._normalize_conninfo('  "postgresql://neondb_owner:pass@ep-demo-pooler.us-east-2.aws.neon.tech/neondb"  '),
+                "postgresql://neondb_owner:pass@ep-demo-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require",
+            )
+            self.assertEqual(
+                db_conn._normalize_conninfo("postgresql://user:pass@ep-demo-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require"),
+                "postgresql://user:pass@ep-demo-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require",
+            )
+
+            # 2. Pool configuration checks (Neon serverless pre-ping, idle recycle < 300s, >= 10s timeouts, keepalives)
+            captured_pool_kwargs = {}
+            real_check_connection = ConnectionPool.check_connection
+
+            class DummyPool:
+                check_connection = real_check_connection
+
+                def __init__(self, conninfo, **kwargs):
+                    captured_pool_kwargs["conninfo"] = conninfo
+                    captured_pool_kwargs.update(kwargs)
+                    self.active = 0
+                    self.max_active = 0
+                    self.closed = False
+
+                @contextmanager
+                def connection(self):
+                    self.active += 1
+                    self.max_active = max(self.max_active, self.active)
+                    conn = MagicMock()
+                    conn.transaction.return_value.__enter__ = lambda _s: None
+                    conn.transaction.return_value.__exit__ = lambda _s, *a: False
+                    try:
+                        yield conn
+                    finally:
+                        self.active -= 1
+
+                def close(self):
+                    self.closed = True
+
+            with patch.object(app_config.Config, "DATABASE_URL", "postgresql://neondb_owner:topsecret99@ep-demo-pooler.us-east-2.aws.neon.tech/neondb"), \
+                 patch("psycopg_pool.ConnectionPool", DummyPool):
+                pool = db_conn.init_db_pool()
+                self.assertEqual(captured_pool_kwargs["min_size"], 0)
+                self.assertGreaterEqual(captured_pool_kwargs["max_size"], 2)
+                self.assertLessEqual(captured_pool_kwargs["max_size"], 5)
+                self.assertGreaterEqual(captured_pool_kwargs["timeout"], 10.0)
+                self.assertLessEqual(captured_pool_kwargs["max_idle"], 180.0)
+                self.assertLessEqual(captured_pool_kwargs["max_lifetime"], 1800.0)
+                self.assertIs(captured_pool_kwargs["check"], real_check_connection)
+                self.assertGreaterEqual(captured_pool_kwargs["kwargs"]["connect_timeout"], 10)
+                self.assertEqual(captured_pool_kwargs["kwargs"]["keepalives"], 1)
+
+                # 3. Repeated exceptions inside get_db_connection never leak connections
+                for _ in range(10):
+                    with self.assertRaises(RuntimeError):
+                        with db_conn.get_db_connection() as c:
+                            c.execute("SELECT 1")
+                            raise RuntimeError("simulated query error")
+                self.assertEqual(pool.active, 0)
+                self.assertEqual(pool.max_active, 1)
+
+                # 4. Fork PID guard rebuilds pool safely after worker fork
+                with patch("database.connection.os.getpid", return_value=999999):
+                    new_pool = db_conn.init_db_pool()
+                    self.assertIsNot(new_pool, pool)
+                    self.assertTrue(pool.closed)
+
+            # 5. PoolTimeout resets wedged pool and surfaces sanitized error without leaking credentials
+            db_conn.close_db_pool()
+
+            class TimeoutPool:
+                check_connection = real_check_connection
+
+                def __init__(self, conninfo, **kwargs):
+                    self.closed = False
+
+                @contextmanager
+                def connection(self):
+                    raise PoolTimeout("couldn't get a connection after 15.00 sec")
+                    yield
+
+                def close(self):
+                    self.closed = True
+
+            with patch.object(app_config.Config, "DATABASE_URL", "postgresql://neondb_owner:secretpw123@ep-demo-pooler.us-east-2.aws.neon.tech/neondb"), \
+                 patch("psycopg_pool.ConnectionPool", TimeoutPool), \
+                 patch("psycopg.connect", side_effect=RuntimeError("password authentication failed for user neondb_owner")):
+                health = db_conn.check_database_health()
+                self.assertEqual(health["status"], "configured_unavailable")
+                self.assertFalse(health["connected"])
+                self.assertIn("PoolTimeout", health["error"])
+                self.assertIn("authentication failed", health["error"])
+                self.assertNotIn("secretpw123", str(health))
+                self.assertIsNone(db_conn._POOL)
+        finally:
+            db_conn.close_db_pool()
+
 
 if __name__ == "__main__":
     unittest.main()
