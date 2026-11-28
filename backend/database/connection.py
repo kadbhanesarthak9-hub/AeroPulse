@@ -7,6 +7,7 @@ Degrades gracefully when DATABASE_URL is absent or PostgreSQL is unreachable.
 import atexit
 import hashlib
 import os
+import re
 import threading
 import time
 import urllib.parse
@@ -36,12 +37,24 @@ def _strip_matching_quotes(val: str) -> str:
     return s
 
 
+def _is_supported_libpq_query_param(key: str, val: str) -> bool:
+    """Return True if libpq/psycopg recognizes the URI query parameter."""
+    try:
+        from psycopg.conninfo import conninfo_to_dict
+        qs = urllib.parse.urlencode([(key, val)])
+        conninfo_to_dict(f"postgresql://u:p@localhost/db?{qs}")
+        return True
+    except Exception:
+        return False
+
+
 def _normalize_conninfo(raw_url: Optional[str]) -> str:
     """
-    Normalize DATABASE_URL cleanly without modifying secrets:
+    Normalize DATABASE_URL cleanly without modifying credentials:
     - Trims whitespace and matching outer quotes
     - Strips accidental 'DATABASE_URL=' or 'psql ' copy-paste prefixes
-    - Removes unsupported ORM-only query parameters (e.g. pgbouncer=true)
+    - Fixes HTML-escaped '&amp;' inside query string if present
+    - Drops unsupported client/ORM URI query parameters (e.g. uselibpqcompat, pgbouncer, schema)
     - Ensures sslmode=require for Neon hosts
     """
     cleaned = _strip_matching_quotes(raw_url or "")
@@ -55,9 +68,16 @@ def _normalize_conninfo(raw_url: Optional[str]) -> str:
         parsed = urllib.parse.urlparse(cleaned)
         if parsed.scheme in ("postgres", "postgresql"):
             host = (parsed.hostname or "").lower()
-            raw_pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
-            unsupported_uri_keys = {"pgbouncer", "connection_limit", "pool_timeout"}
-            qparams = [(k, v) for (k, v) in raw_pairs if k.lower() not in unsupported_uri_keys]
+            query_str = parsed.query.replace("&amp;", "&")
+            raw_pairs = urllib.parse.parse_qsl(query_str, keep_blank_values=True)
+            unsupported_uri_keys = {"uselibpqcompat", "pgbouncer", "connection_limit", "pool_timeout", "schema", "pooling"}
+            qparams = []
+            for k, v in raw_pairs:
+                norm_k = k[4:] if k.lower().startswith("amp;") else k
+                if norm_k.lower() in unsupported_uri_keys:
+                    continue
+                if _is_supported_libpq_query_param(norm_k, v):
+                    qparams.append((norm_k, v))
             if host.endswith(".neon.tech") and not any(k.lower() == "sslmode" for k, _ in qparams):
                 qparams.append(("sslmode", "require"))
             new_query = urllib.parse.urlencode(qparams)
@@ -107,7 +127,9 @@ def _sanitize_db_error(exc: Exception) -> str:
     if "invalid connection option" in msg:
         return f"{exc_name}: invalid connection option"
     if "invalid uri query parameter" in msg:
-        return f"{exc_name}: invalid URI query parameter"
+        m = re.search(r'invalid uri query parameter:\s*"?([a-z0-9_;\-]+)"?', msg)
+        param = m.group(1) if m else "unknown"
+        return f"{exc_name}: invalid URI query parameter ({param})"
     if 'missing "="' in msg or "invalid dsn" in msg:
         return f"{exc_name}: invalid DSN format"
     if "authentication failed" in msg or "password" in msg or "28p01" in msg:

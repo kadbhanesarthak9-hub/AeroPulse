@@ -1261,7 +1261,7 @@ class AeroPulseBackendTestCase(unittest.TestCase):
                 "postgresql://neondb_owner:pass@ep-demo-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require",
             )
             self.assertEqual(
-                db_conn._normalize_conninfo("psql 'postgresql://user:pass@ep-demo-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require&pgbouncer=true'"),
+                db_conn._normalize_conninfo("psql 'postgresql://user:pass@ep-demo-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require&uselibpqcompat=true&pgbouncer=true&schema=public'"),
                 "postgresql://user:pass@ep-demo-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require",
             )
             self.assertEqual(
