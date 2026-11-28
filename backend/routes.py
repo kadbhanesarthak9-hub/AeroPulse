@@ -10,7 +10,12 @@ from typing import Optional
 from flask import Blueprint, request, jsonify
 from config import Config
 from aqi_engine import get_standards_documentation
-from providers import load_demo_cities, get_city_telemetry
+from providers import (
+    OPENAQ_FRESHNESS_HOURS,
+    fetch_openaq_live_stations,
+    get_city_telemetry,
+    load_demo_cities,
+)
 from forecast_engine import get_history_and_forecast
 from ai_copilot import generate_copilot_reply, get_gemini_runtime_status, resolve_gemini_provider
 from database import (
@@ -68,12 +73,26 @@ def _parse_common_params():
 @api_bp.route("/health", methods=["GET"])
 def health():
     g_status = get_gemini_runtime_status()
+    db_configured = is_database_configured()
+    if db_configured:
+        db_health = check_database_health()
+        db_status = db_health.get("status", "configured_unavailable")
+        db_connected = bool(db_health.get("connected"))
+        db_schema_ready = bool(db_health.get("schema_ready"))
+    else:
+        db_status = "not_configured"
+        db_connected = False
+        db_schema_ready = False
+
     return jsonify({
         "status": "ok",
         "service": Config.APP_NAME,
         "version": Config.VERSION,
         "capabilities": {
-            "database_configured": is_database_configured(),
+            "database_configured": db_configured,
+            "database_status": db_status,
+            "database_connected": db_connected,
+            "database_schema_ready": db_schema_ready,
             "gemini_configured": g_status["gemini_configured"],
             "gemini_verified": g_status["gemini_verified"],
             "gemini_status": g_status["gemini_status"],
@@ -196,11 +215,48 @@ def get_stations():
     raw_city_id = request.args.get("city_id")
     city_param = (request.args.get("city") or "all").strip().lower()
     standard = (request.args.get("standard") or "epa").strip().lower()
+    source = (request.args.get("source") or "demo").strip().lower()
     if standard not in VALID_STANDARDS:
         return jsonify({"error": f"Invalid standard '{standard}'"}), 400
+    if source not in VALID_SOURCES:
+        return jsonify({"error": f"Invalid source '{source}'"}), 400
 
     cities = load_demo_cities()
     if raw_city_id is None and city_param == "all":
+        if source == "live":
+            unavailable_stations = []
+            for cid, cdata in cities.items():
+                for s in cdata.get("stations", []):
+                    unavailable_stations.append({
+                        "id": s["id"],
+                        "name": s["name"],
+                        "coords": s["coords"],
+                        "pm25": None,
+                        "pm10": None,
+                        "no2": None,
+                        "o3": None,
+                        "status": "Reference Metadata",
+                        "aqi": None,
+                        "category": "Unavailable",
+                        "statusClass": "status-unavailable",
+                        "color": "#71717A",
+                        "lastUpdated": "Unavailable",
+                        "hardware": s.get("hardware", "Reference Node"),
+                        "data_mode": "unavailable",
+                        "cityId": cid,
+                        "cityName": cdata["name"],
+                        "country": cdata["country"],
+                    })
+            return jsonify({
+                "city": "all",
+                "standard": standard,
+                "stations": unavailable_stations,
+                "data_mode": "unavailable",
+                "openaq_configured": bool(Config.OPENAQ_API_KEY),
+                "station_provider": "OpenAQ v3 (select a single city for live query)" if Config.OPENAQ_API_KEY else "not_configured",
+                "freshness_threshold_hours": OPENAQ_FRESHNESS_HOURS,
+            }), 200
+
         all_stations = []
         for cid in cities:
             t = get_city_telemetry(cid, standard=standard, source_mode="demo")
@@ -212,8 +268,83 @@ def get_stations():
     if not resolved_slug:
         return jsonify({"error": f"Unknown city '{raw_city_id or city_param}'"}), 404
 
-    t = get_city_telemetry(resolved_slug, standard=standard, source_mode="demo")
-    resp_payload = {"city": resolved_slug, "standard": standard, "stations": t["stations"], "data_mode": t["data_mode"]}
+    if source == "live":
+        base = cities[resolved_slug]
+        lat, lon = base["coords"]
+        if Config.OPENAQ_API_KEY:
+            stations, meta = fetch_openaq_live_stations(lat, lon, standard=standard, city_name=base["name"])
+            if stations:
+                has_online = any(s.get("status") == "Online" for s in stations)
+                has_stale = any(s.get("status") == "Stale" for s in stations)
+                mode = "live" if has_online else ("stale" if has_stale else "unavailable")
+            else:
+                stations = [
+                    {
+                        "id": st["id"],
+                        "name": st["name"],
+                        "coords": st["coords"],
+                        "pm25": None,
+                        "pm10": None,
+                        "no2": None,
+                        "o3": None,
+                        "status": "Reference Metadata",
+                        "aqi": None,
+                        "category": "Unavailable",
+                        "statusClass": "status-unavailable",
+                        "color": "#71717A",
+                        "lastUpdated": "Unavailable",
+                        "hardware": st.get("hardware", "Reference Node"),
+                        "data_mode": "unavailable",
+                    }
+                    for st in base.get("stations", [])
+                ]
+                mode = "unavailable"
+            resp_payload = {
+                "city": resolved_slug,
+                "standard": standard,
+                "stations": stations,
+                "data_mode": mode,
+                "openaq_configured": True,
+                "openaq_status": meta.get("openaq_status"),
+                "station_provider": "OpenAQ v3",
+                "freshness_threshold_hours": OPENAQ_FRESHNESS_HOURS,
+                "error": meta.get("error"),
+            }
+        else:
+            ref_stations = [
+                {
+                    "id": st["id"],
+                    "name": st["name"],
+                    "coords": st["coords"],
+                    "pm25": None,
+                    "pm10": None,
+                    "no2": None,
+                    "o3": None,
+                    "status": "Reference Metadata",
+                    "aqi": None,
+                    "category": "Unavailable",
+                    "statusClass": "status-unavailable",
+                    "color": "#71717A",
+                    "lastUpdated": "Unavailable",
+                    "hardware": st.get("hardware", "Reference Node"),
+                    "data_mode": "unavailable",
+                }
+                for st in base.get("stations", [])
+            ]
+            resp_payload = {
+                "city": resolved_slug,
+                "standard": standard,
+                "stations": ref_stations,
+                "data_mode": "unavailable",
+                "openaq_configured": False,
+                "openaq_status": "not_configured",
+                "station_provider": "not_configured",
+                "freshness_threshold_hours": OPENAQ_FRESHNESS_HOURS,
+            }
+    else:
+        t = get_city_telemetry(resolved_slug, standard=standard, source_mode="demo")
+        resp_payload = {"city": resolved_slug, "standard": standard, "stations": t["stations"], "data_mode": t["data_mode"]}
+
     if is_database_configured():
         try:
             db_stations = list_stations_from_db(

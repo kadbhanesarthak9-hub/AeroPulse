@@ -10,8 +10,10 @@ Preserves missing values as None and never silently masks failed live requests a
 import json
 import logging
 import os
+import threading
 import time
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Dict, Any, Optional, List, Tuple
 import httpx
 
@@ -24,6 +26,28 @@ OPEN_METEO_AQ_URL = "https://air-quality-api.open-meteo.com/v1/air-quality"
 OPEN_METEO_WX_URL = "https://api.open-meteo.com/v1/forecast"
 OPEN_METEO_AQ_CURRENT_VARS = "us_aqi,pm10,pm2_5,carbon_monoxide,nitrogen_dioxide,sulphur_dioxide,ozone"
 OPEN_METEO_WX_CURRENT_VARS = "temperature_2m,relative_humidity_2m,surface_pressure,wind_speed_10m,wind_direction_10m"
+
+MET_NORWAY_FORECAST_URL = "https://api.met.no/weatherapi/locationforecast/2.0/compact"
+MET_NORWAY_USER_AGENT = "AeroPulse/2.0 (https://github.com/kadbhanesarthak9-hub/AeroPulse)"
+MET_NORWAY_NON_NORDIC_MIN_TTL_SECONDS = 6 * 3600
+MET_NORWAY_NORDIC_MIN_TTL_SECONDS = 1800
+
+WEATHERAPI_CURRENT_URL = "https://api.weatherapi.com/v1/current.json"
+
+OPENAQ_LOCATIONS_URL = "https://api.openaq.org/v3/locations"
+OPENAQ_FRESHNESS_HOURS = 6.0
+OPENAQ_MAX_LOCATIONS = 10
+OPENAQ_MAX_LATEST_QUERIES = 5
+OPENAQ_RADIUS_METERS = 25000
+
+_met_norway_cache: Dict[Tuple[float, float], Dict[str, Any]] = {}
+_met_norway_cache_lock = threading.Lock()
+
+
+def clear_met_norway_cache() -> None:
+    """Clear the in-memory MET Norway weather forecast cache (used in tests and resets)."""
+    with _met_norway_cache_lock:
+        _met_norway_cache.clear()
 
 POLLUTANT_META = {
     "pm25": {"symbol": "PM2.5", "name": "Fine Particulate Matter", "unit": "µg/m³", "limit": 15.0, "impact": "Penetrates deep alveolar sacs and enters systemic circulation", "source": "Combustion engines, biomass burning, secondary aerosols"},
@@ -370,6 +394,82 @@ def _fetch_open_meteo_air_quality(client: httpx.Client, lat: float, lon: float) 
     )
 
 
+_MET_SYMBOL_LABELS = {
+    "clearsky": "Clear Sky",
+    "fair": "Fair",
+    "partlycloudy": "Partly Cloudy",
+    "cloudy": "Cloudy",
+    "fog": "Fog",
+    "lightrainshowers": "Light Rain Showers",
+    "rainshowers": "Rain Showers",
+    "heavyrainshowers": "Heavy Rain Showers",
+    "lightrain": "Light Rain",
+    "rain": "Rain",
+    "heavyrain": "Heavy Rain",
+    "lightrainandthunder": "Light Rain & Thunder",
+    "rainandthunder": "Rain & Thunder",
+    "heavyrainandthunder": "Heavy Rain & Thunder",
+    "lightrainshowersandthunder": "Light Showers & Thunder",
+    "rainshowersandthunder": "Showers & Thunder",
+    "heavyrainshowersandthunder": "Heavy Showers & Thunder",
+    "lightsleet": "Light Sleet",
+    "sleet": "Sleet",
+    "heavysleet": "Heavy Sleet",
+    "lightsnow": "Light Snow",
+    "snow": "Snow",
+    "heavysnow": "Heavy Snow",
+}
+
+
+def _to_float(value: Any) -> Optional[float]:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_nordic_coords(lat: float, lon: float) -> bool:
+    return 54.0 <= lat <= 72.0 and 4.0 <= lon <= 32.0
+
+
+def _parse_expires_timestamp(expires_header: Optional[str]) -> Optional[float]:
+    if not expires_header or not str(expires_header).strip():
+        return None
+    try:
+        dt = parsedate_to_datetime(str(expires_header).strip())
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _compute_met_cache_expiry(now_ts: float, lat: float, lon: float, expires_header: Optional[str]) -> float:
+    min_ttl = MET_NORWAY_NORDIC_MIN_TTL_SECONDS if _is_nordic_coords(lat, lon) else MET_NORWAY_NON_NORDIC_MIN_TTL_SECONDS
+    min_expiry = now_ts + min_ttl
+    hdr_ts = _parse_expires_timestamp(expires_header)
+    if hdr_ts is not None and hdr_ts > min_expiry:
+        return hdr_ts
+    if _is_nordic_coords(lat, lon) and hdr_ts is not None and hdr_ts > now_ts:
+        return hdr_ts
+    return min_expiry
+
+
+def _format_met_symbol_code(symbol_code: Optional[str]) -> str:
+    if not isinstance(symbol_code, str) or not symbol_code.strip():
+        return "Forecast Conditions"
+    cleaned = symbol_code.strip().lower()
+    for suffix in ("_polartwilight", "_day", "_night"):
+        if cleaned.endswith(suffix):
+            cleaned = cleaned[: -len(suffix)]
+            break
+    if cleaned in _MET_SYMBOL_LABELS:
+        return _MET_SYMBOL_LABELS[cleaned]
+    return cleaned.replace("_", " ").title()
+
+
 def _fetch_open_meteo_weather(client: httpx.Client, lat: float, lon: float) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     return fetch_open_meteo_json(
         client,
@@ -384,15 +484,447 @@ def _fetch_open_meteo_weather(client: httpx.Client, lat: float, lon: float) -> T
     )
 
 
+def _fetch_weatherapi_current(lat: float, lon: float) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    api_key = (Config.WEATHERAPI_KEY or "").strip()
+    if not api_key:
+        return None, None
+    try:
+        headers = {"Accept": "application/json", "User-Agent": "AeroPulse/2.0"}
+        with httpx.Client(timeout=Config.HTTP_TIMEOUT_SECONDS, headers=headers) as client:
+            resp = client.get(
+                WEATHERAPI_CURRENT_URL,
+                params={"key": api_key, "q": f"{round(float(lat), 4)},{round(float(lon), 4)}", "aqi": "no"},
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+        current = payload.get("current") if isinstance(payload, dict) else None
+        if not isinstance(current, dict) or not current:
+            return None, "WeatherAPI returned malformed payload"
+        temp_c = _to_float(current.get("temp_c"))
+        temp_f = _to_float(current.get("temp_f"))
+        if temp_f is None and temp_c is not None:
+            temp_f = round((temp_c * 9 / 5) + 32, 1)
+        humidity = _to_float(current.get("humidity"))
+        wind_kmh = _to_float(current.get("wind_kph"))
+        pressure_mb = _to_float(current.get("pressure_mb"))
+        cond_text = ((current.get("condition") or {}).get("text") or "Current Observation").strip()
+        return {
+            "tempC": round(temp_c, 1) if temp_c is not None else None,
+            "tempF": round(temp_f, 1) if temp_f is not None else None,
+            "humidity": round(humidity, 1) if humidity is not None else None,
+            "windSpeedKmh": round(wind_kmh, 1) if wind_kmh is not None else None,
+            "windSpeed": f"{round(wind_kmh, 1)} km/h" if wind_kmh is not None else "Unavailable",
+            "windDirection": current.get("wind_dir") or _wind_deg_to_compass(_to_float(current.get("wind_degree"))),
+            "pressure": f"{round(pressure_mb, 1)} hPa" if pressure_mb is not None else "Unavailable",
+            "uvIndex": str(current.get("uv")) if current.get("uv") is not None else "N/A",
+            "visibility": f"{current.get('vis_km')} km" if current.get("vis_km") is not None else "N/A",
+            "condition": f"{cond_text} (WeatherAPI Observation)",
+            "source": "WeatherAPI",
+            "sourceType": "observation",
+        }, None
+    except httpx.HTTPStatusError as exc:
+        status = exc.response.status_code if exc.response is not None else "unknown"
+        logger.warning("[AeroPulse WeatherAPI] HTTP %s", status)
+        return None, f"WeatherAPI failed (HTTP {status})"
+    except httpx.TimeoutException:
+        logger.warning("[AeroPulse WeatherAPI] Request timed out")
+        return None, f"WeatherAPI timed out after {Config.HTTP_TIMEOUT_SECONDS}s"
+    except (httpx.RequestError, ValueError) as exc:
+        logger.warning("[AeroPulse WeatherAPI] Request error %s", type(exc).__name__)
+        return None, f"WeatherAPI request failed: {type(exc).__name__}"
+
+
+def _fetch_met_norway_forecast(lat: float, lon: float) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """
+    Fetch weather forecast fallback from MET Norway Locationforecast 2.0 compact.
+    Uses 4-decimal rounded coordinates, truthful User-Agent, and caches non-Nordic
+    coordinates for at least 6 hours (or longer if Expires header specifies later).
+    """
+    r_lat = round(float(lat), 4)
+    r_lon = round(float(lon), 4)
+    cache_key = (r_lat, r_lon)
+    now_ts = time.time()
+
+    with _met_norway_cache_lock:
+        cached = _met_norway_cache.get(cache_key)
+        if cached and cached.get("expires_at", 0) > now_ts:
+            return dict(cached["weather"]), None
+
+    try:
+        headers = {"Accept": "application/json", "User-Agent": MET_NORWAY_USER_AGENT}
+        with httpx.Client(timeout=Config.HTTP_TIMEOUT_SECONDS, headers=headers) as client:
+            resp = client.get(MET_NORWAY_FORECAST_URL, params={"lat": r_lat, "lon": r_lon})
+            resp.raise_for_status()
+            payload = resp.json()
+    except httpx.HTTPStatusError as exc:
+        status = exc.response.status_code if exc.response is not None else "unknown"
+        logger.warning("[AeroPulse MET Norway] HTTP %s for (%s, %s)", status, r_lat, r_lon)
+        return None, f"MET Norway failed (HTTP {status})"
+    except httpx.TimeoutException:
+        logger.warning("[AeroPulse MET Norway] Request timed out for (%s, %s)", r_lat, r_lon)
+        return None, f"MET Norway timed out after {Config.HTTP_TIMEOUT_SECONDS}s"
+    except (httpx.RequestError, ValueError) as exc:
+        logger.warning("[AeroPulse MET Norway] Request error %s", type(exc).__name__)
+        return None, f"MET Norway request failed: {type(exc).__name__}"
+
+    if not isinstance(payload, dict):
+        return None, "MET Norway returned malformed JSON payload"
+    props = payload.get("properties")
+    timeseries = props.get("timeseries") if isinstance(props, dict) else None
+    if not isinstance(timeseries, list) or not timeseries or not isinstance(timeseries[0], dict):
+        return None, "MET Norway returned empty or malformed timeseries"
+
+    ts0 = timeseries[0]
+    data_block = ts0.get("data")
+    instant = data_block.get("instant") if isinstance(data_block, dict) else None
+    details = instant.get("details") if isinstance(instant, dict) else None
+    if not isinstance(details, dict) or not details:
+        return None, "MET Norway returned malformed forecast details"
+
+    temp_c = _to_float(details.get("air_temperature"))
+    humidity = _to_float(details.get("relative_humidity"))
+    pressure_hpa = _to_float(details.get("air_pressure_at_sea_level"))
+    wind_ms = _to_float(details.get("wind_speed"))
+    wind_deg = _to_float(details.get("wind_from_direction"))
+
+    if all(v is None for v in (temp_c, humidity, pressure_hpa, wind_ms)):
+        return None, "MET Norway forecast details lacked numeric meteorological fields"
+
+    temp_c_clean = round(temp_c, 1) if temp_c is not None else None
+    temp_f_clean = round((temp_c_clean * 9 / 5) + 32, 1) if temp_c_clean is not None else None
+    humidity_clean = round(humidity, 1) if humidity is not None else None
+    if humidity_clean is not None and humidity_clean.is_integer():
+        humidity_clean = int(humidity_clean)
+    wind_kmh = round(wind_ms * 3.6, 1) if wind_ms is not None else None
+
+    symbol_code = None
+    for horizon in ("next_1_hours", "next_6_hours", "next_12_hours"):
+        h_block = data_block.get(horizon)
+        if isinstance(h_block, dict):
+            summary = h_block.get("summary")
+            if isinstance(summary, dict) and isinstance(summary.get("symbol_code"), str):
+                symbol_code = summary["symbol_code"]
+                break
+
+    readable_symbol = _format_met_symbol_code(symbol_code)
+    weather = {
+        "tempC": temp_c_clean,
+        "tempF": temp_f_clean,
+        "humidity": humidity_clean,
+        "windSpeedKmh": wind_kmh,
+        "windSpeed": f"{wind_kmh} km/h" if wind_kmh is not None else "Unavailable",
+        "windDirection": _wind_deg_to_compass(wind_deg),
+        "pressure": f"{round(pressure_hpa, 1)} hPa" if pressure_hpa is not None else "Unavailable",
+        "uvIndex": "N/A (MET Norway Forecast)",
+        "visibility": "N/A",
+        "condition": f"{readable_symbol} (MET Norway Forecast)",
+        "source": "MET Norway Locationforecast 2.0",
+        "sourceType": "forecast",
+        "forecastTime": ts0.get("time"),
+    }
+
+    expires_header = resp.headers.get("expires") or resp.headers.get("Expires")
+    expires_at = _compute_met_cache_expiry(time.time(), r_lat, r_lon, expires_header)
+    with _met_norway_cache_lock:
+        _met_norway_cache[cache_key] = {
+            "weather": dict(weather),
+            "expires_at": expires_at,
+        }
+
+    return weather, None
+
+
+def _parse_iso_utc(raw_ts: Optional[str]) -> Optional[datetime]:
+    if not isinstance(raw_ts, str) or not raw_ts.strip():
+        return None
+    cleaned = raw_ts.strip()
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(cleaned)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def _normalize_openaq_param(name: Any) -> Optional[str]:
+    if not isinstance(name, str):
+        return None
+    key = name.strip().lower()
+    mapping = {
+        "pm25": "pm25",
+        "pm2.5": "pm25",
+        "pm10": "pm10",
+        "no2": "no2",
+        "so2": "so2",
+        "co": "co",
+        "o3": "o3",
+    }
+    return mapping.get(key)
+
+
+def _convert_openaq_value(param_key: str, value: float, units: Optional[str]) -> Optional[float]:
+    u = (units or "").strip().lower().replace("µ", "u")
+    if param_key in ("pm25", "pm10"):
+        if "mg/m" in u:
+            return round(value * 1000.0, 2)
+        return round(value, 2)
+    if param_key in ("o3", "no2", "so2"):
+        if "ug/m" in u:
+            return ugm3_to_ppb(value, param_key)
+        if "ppm" in u:
+            return round(value * 1000.0, 2)
+        return round(value, 2)
+    if param_key == "co":
+        if "ug/m" in u:
+            return mgm3_to_ppm(value / 1000.0)
+        if "mg/m" in u:
+            return mgm3_to_ppm(value)
+        if "ppb" in u:
+            return round(value / 1000.0, 3)
+        return round(value, 3)
+    return None
+
+
+def fetch_openaq_live_stations(
+    lat: float,
+    lon: float,
+    standard: str = "epa",
+    city_name: str = "",
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """
+    Fetch optional ground monitoring stations from OpenAQ v3 using X-API-Key header only.
+    Returns (stations, metadata). Never exposes OPENAQ_API_KEY and never fakes live stations.
+    """
+    api_key = (Config.OPENAQ_API_KEY or "").strip()
+    if not api_key:
+        return [], {
+            "openaq_configured": False,
+            "openaq_status": "not_configured",
+            "freshness_threshold_hours": OPENAQ_FRESHNESS_HOURS,
+            "error": None,
+        }
+
+    std = (standard or "epa").strip().lower()
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": "AeroPulse/2.0",
+        "X-API-Key": api_key,
+    }
+    params = {
+        "coordinates": f"{round(float(lat), 6)},{round(float(lon), 6)}",
+        "radius": OPENAQ_RADIUS_METERS,
+        "limit": OPENAQ_MAX_LOCATIONS,
+    }
+
+    try:
+        with httpx.Client(timeout=Config.HTTP_TIMEOUT_SECONDS, headers=headers) as client:
+            loc_resp = client.get(OPENAQ_LOCATIONS_URL, params=params)
+            loc_resp.raise_for_status()
+            loc_payload = loc_resp.json()
+            results = loc_payload.get("results") if isinstance(loc_payload, dict) else None
+            if not isinstance(results, list):
+                return [], {
+                    "openaq_configured": True,
+                    "openaq_status": "error",
+                    "freshness_threshold_hours": OPENAQ_FRESHNESS_HOURS,
+                    "error": "OpenAQ returned malformed locations payload",
+                }
+
+            now_utc = datetime.now(timezone.utc)
+            stations: List[Dict[str, Any]] = []
+            for loc in results[:OPENAQ_MAX_LATEST_QUERIES]:
+                if not isinstance(loc, dict) or loc.get("id") is None:
+                    continue
+                loc_id = loc["id"]
+                loc_name = str(loc.get("name") or f"{city_name} Station #{loc_id}".strip())
+                provider_obj = loc.get("provider")
+                provider_name = (
+                    str(provider_obj.get("name"))
+                    if isinstance(provider_obj, dict) and provider_obj.get("name")
+                    else "OpenAQ v3"
+                )
+                coords_obj = loc.get("coordinates") if isinstance(loc.get("coordinates"), dict) else {}
+                st_lat = _to_float(coords_obj.get("latitude"))
+                st_lon = _to_float(coords_obj.get("longitude"))
+                st_coords = [st_lat, st_lon] if (st_lat is not None and st_lon is not None) else [lat, lon]
+
+                sensor_map: Dict[Any, Dict[str, str]] = {}
+                for sensor in (loc.get("sensors") or []):
+                    if not isinstance(sensor, dict) or sensor.get("id") is None:
+                        continue
+                    param_meta = sensor.get("parameter") if isinstance(sensor.get("parameter"), dict) else {}
+                    norm_param = _normalize_openaq_param(param_meta.get("name"))
+                    if norm_param:
+                        sensor_map[sensor["id"]] = {
+                            "param": norm_param,
+                            "units": str(param_meta.get("units") or ""),
+                        }
+
+                pollutant_values: Dict[str, Optional[float]] = {
+                    "pm25": None,
+                    "pm10": None,
+                    "o3": None,
+                    "no2": None,
+                    "so2": None,
+                    "co": None,
+                }
+                latest_dt: Optional[datetime] = None
+
+                try:
+                    latest_resp = client.get(f"{OPENAQ_LOCATIONS_URL}/{loc_id}/latest")
+                    latest_resp.raise_for_status()
+                    latest_payload = latest_resp.json()
+                    latest_rows = latest_payload.get("results") if isinstance(latest_payload, dict) else None
+                except (httpx.HTTPStatusError, httpx.TimeoutException, httpx.RequestError, ValueError):
+                    latest_rows = None
+
+                if isinstance(latest_rows, list):
+                    for meas in latest_rows:
+                        if not isinstance(meas, dict):
+                            continue
+                        sid = meas.get("sensorsId") if meas.get("sensorsId") is not None else meas.get("sensorId")
+                        s_info = sensor_map.get(sid)
+                        if s_info is None and isinstance(meas.get("parameter"), dict):
+                            np = _normalize_openaq_param(meas["parameter"].get("name"))
+                            if np:
+                                s_info = {"param": np, "units": str(meas["parameter"].get("units") or "")}
+                        if s_info is None:
+                            continue
+                        raw_val = _to_float(meas.get("value"))
+                        if raw_val is None or raw_val < 0:
+                            continue
+                        converted = _convert_openaq_value(s_info["param"], raw_val, s_info["units"])
+                        if converted is not None:
+                            pollutant_values[s_info["param"]] = converted
+                        dt_obj = meas.get("datetime") if isinstance(meas.get("datetime"), dict) else {}
+                        cand_dt = _parse_iso_utc(dt_obj.get("utc")) or _parse_iso_utc(dt_obj.get("local"))
+                        if cand_dt is not None and (latest_dt is None or cand_dt > latest_dt):
+                            latest_dt = cand_dt
+
+                age_hours: Optional[float] = None
+                if latest_dt is not None:
+                    age_hours = max(0.0, (now_utc - latest_dt).total_seconds() / 3600.0)
+
+                aqi_calc = compute_aqi_from_pollutants(pollutant_values, standard=std)
+                station_aqi = aqi_calc.get("aqi")
+
+                if station_aqi is None or latest_dt is None or age_hours is None:
+                    st_status = "Unavailable"
+                    st_category = "Unavailable"
+                    st_class = "status-unavailable"
+                    st_color = "#71717A"
+                    st_mode = "unavailable"
+                elif age_hours <= OPENAQ_FRESHNESS_HOURS:
+                    cls = classify_aqi(station_aqi, std)
+                    st_status = "Online"
+                    st_category = cls["category"]
+                    st_class = cls["status_class"]
+                    st_color = cls["color"]
+                    st_mode = "live"
+                else:
+                    cls = classify_aqi(station_aqi, std)
+                    st_status = "Stale"
+                    st_category = f"{cls['category']} (Stale)"
+                    st_class = "status-stale"
+                    st_color = "#D97706"
+                    st_mode = "stale"
+
+                stations.append({
+                    "id": f"openaq-{loc_id}",
+                    "openaqLocationId": loc_id,
+                    "name": loc_name,
+                    "coords": st_coords,
+                    "pm25": pollutant_values["pm25"],
+                    "pm10": pollutant_values["pm10"],
+                    "no2": pollutant_values["no2"],
+                    "so2": pollutant_values["so2"],
+                    "co": pollutant_values["co"],
+                    "o3": pollutant_values["o3"],
+                    "status": st_status,
+                    "aqi": station_aqi,
+                    "category": st_category,
+                    "statusClass": st_class,
+                    "color": st_color,
+                    "lastUpdated": latest_dt.isoformat() if latest_dt is not None else "Unavailable",
+                    "freshnessHours": round(age_hours, 2) if age_hours is not None else None,
+                    "provider": provider_name,
+                    "source": "OpenAQ v3",
+                    "hardware": f"OpenAQ v3 · {provider_name}",
+                    "data_mode": st_mode,
+                })
+
+            return stations, {
+                "openaq_configured": True,
+                "openaq_status": "ok" if stations else "no_stations",
+                "locations_found": len(results),
+                "stations_returned": len(stations),
+                "freshness_threshold_hours": OPENAQ_FRESHNESS_HOURS,
+                "error": None,
+            }
+    except httpx.HTTPStatusError as exc:
+        status = exc.response.status_code if exc.response is not None else "unknown"
+        status_tag = "auth_failed" if status in (401, 403) else ("rate_limited" if status == 429 else "error")
+        logger.warning("[AeroPulse OpenAQ] HTTP %s", status)
+        return [], {
+            "openaq_configured": True,
+            "openaq_status": status_tag,
+            "freshness_threshold_hours": OPENAQ_FRESHNESS_HOURS,
+            "error": f"OpenAQ v3 failed (HTTP {status})",
+        }
+    except httpx.TimeoutException:
+        logger.warning("[AeroPulse OpenAQ] Request timed out")
+        return [], {
+            "openaq_configured": True,
+            "openaq_status": "timeout",
+            "freshness_threshold_hours": OPENAQ_FRESHNESS_HOURS,
+            "error": f"OpenAQ v3 timed out after {Config.HTTP_TIMEOUT_SECONDS}s",
+        }
+    except (httpx.RequestError, ValueError) as exc:
+        logger.warning("[AeroPulse OpenAQ] Request error %s", type(exc).__name__)
+        return [], {
+            "openaq_configured": True,
+            "openaq_status": "error",
+            "freshness_threshold_hours": OPENAQ_FRESHNESS_HOURS,
+            "error": f"OpenAQ v3 request failed: {type(exc).__name__}",
+        }
+
+
+def _build_reference_unavailable_stations(base: Dict[str, Any], obs_time: str) -> List[Dict[str, Any]]:
+    return [
+        {
+            "id": st["id"],
+            "name": st["name"],
+            "coords": st["coords"],
+            "pm25": None,
+            "pm10": None,
+            "no2": None,
+            "o3": None,
+            "status": "Reference Metadata",
+            "aqi": None,
+            "category": "City Grid Only",
+            "statusClass": "status-unavailable",
+            "color": "#71717A",
+            "lastUpdated": obs_time,
+            "hardware": st.get("hardware", "Reference Node"),
+            "data_mode": "unavailable",
+        }
+        for st in base.get("stations", [])
+    ]
+
+
 def _is_valid_us_aqi(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= 500
 
 
 def _fetch_live_city_telemetry(base: Dict[str, Any], standard: str) -> Dict[str, Any]:
     """
-    Fetches live air quality & weather separately from Open-Meteo (free, no key required).
-    Air-quality success is preserved even if the separate weather request fails.
-    On air-quality failure, returns explicit 'unavailable' payload—never faking live readings.
+    Fetches live air quality & weather separately.
+    Open-Meteo Air Quality is the authoritative AQI source; weather falls back across
+    Open-Meteo Weather -> optional WeatherAPI (when configured) -> MET Norway Forecast 2.0.
+    Air-quality success is preserved even if every weather provider fails.
     """
     if not Config.ALLOW_LIVE_PROVIDERS:
         return _unavailable_payload(base, standard, "Live providers are disabled in backend configuration.")
@@ -449,7 +981,11 @@ def _fetch_live_city_telemetry(base: Dict[str, Any], standard: str) -> Dict[str,
     enriched_pollutants = _enrich_pollutants(raw_pollutants)
 
     obs_time = curr_aq.get("time") or datetime.now(timezone.utc).isoformat()
-    if wx_json is not None:
+    weather_mode = "unavailable"
+    weather_source = "Unavailable"
+    weather_fallback_err = wx_err
+
+    if wx_json is not None and curr_wx:
         temp_c = curr_wx.get("temperature_2m")
         temp_f = round((temp_c * 9 / 5) + 32, 1) if temp_c is not None else None
         wind_kmh = curr_wx.get("wind_speed_10m")
@@ -465,42 +1001,61 @@ def _fetch_live_city_telemetry(base: Dict[str, Any], standard: str) -> Dict[str,
             "uvIndex": "N/A (Open-Meteo)",
             "visibility": "N/A",
             "condition": "Live Atmospheric Observation",
+            "source": "Open-Meteo Weather",
+            "sourceType": "observation",
         }
+        weather_mode = "live"
+        weather_source = "Open-Meteo Weather API"
     else:
-        weather = {
-            "tempC": None,
-            "tempF": None,
-            "humidity": None,
-            "windSpeedKmh": None,
-            "windSpeed": "Unavailable",
-            "windDirection": "N/A",
-            "pressure": "Unavailable",
-            "uvIndex": "Unavailable",
-            "visibility": "Unavailable",
-            "condition": "Weather Telemetry Unavailable",
-        }
+        fallback_weather = None
+        if Config.WEATHERAPI_KEY:
+            fallback_weather, wapi_err = _fetch_weatherapi_current(lat, lon)
+            if fallback_weather is not None:
+                weather = fallback_weather
+                weather_mode = "live"
+                weather_source = "WeatherAPI Current Observation"
+            elif wapi_err:
+                weather_fallback_err = wapi_err
 
-    # Preserve station list metadata with unavailable live station-level sub-feeds
-    stations = [
-        {
-            "id": st["id"],
-            "name": st["name"],
-            "coords": st["coords"],
-            "pm25": None,
-            "pm10": None,
-            "no2": None,
-            "o3": None,
-            "status": "Reference Metadata",
-            "aqi": None,
-            "category": "City Grid Only",
-            "statusClass": "status-unavailable",
-            "color": "#71717A",
-            "lastUpdated": obs_time,
-            "hardware": st.get("hardware", "Reference Node"),
-            "data_mode": "unavailable",
-        }
-        for st in base.get("stations", [])
-    ]
+        if fallback_weather is None:
+            met_weather, met_err = _fetch_met_norway_forecast(lat, lon)
+            if met_weather is not None:
+                weather = met_weather
+                weather_mode = "forecast"
+                weather_source = "MET Norway Locationforecast 2.0 (FORECAST)"
+            else:
+                if met_err:
+                    weather_fallback_err = f"{wx_err}; {met_err}" if wx_err else met_err
+                weather = {
+                    "tempC": None,
+                    "tempF": None,
+                    "humidity": None,
+                    "windSpeedKmh": None,
+                    "windSpeed": "Unavailable",
+                    "windDirection": "N/A",
+                    "pressure": "Unavailable",
+                    "uvIndex": "Unavailable",
+                    "visibility": "Unavailable",
+                    "condition": "Weather Telemetry Unavailable",
+                    "source": "Unavailable",
+                    "sourceType": "unavailable",
+                }
+                weather_mode = "unavailable"
+                weather_source = "Unavailable"
+
+    # Optional OpenAQ v3 live stations when OPENAQ_API_KEY is configured
+    openaq_meta: Dict[str, Any] = {"openaq_configured": bool(Config.OPENAQ_API_KEY), "openaq_status": "not_configured"}
+    if Config.OPENAQ_API_KEY:
+        openaq_stations, openaq_meta = fetch_openaq_live_stations(lat, lon, std, base["name"])
+        if openaq_stations:
+            stations = openaq_stations
+            stations_source = "OpenAQ v3"
+        else:
+            stations = _build_reference_unavailable_stations(base, obs_time)
+            stations_source = "Reference Grid Metadata"
+    else:
+        stations = _build_reference_unavailable_stations(base, obs_time)
+        stations_source = "Reference Grid Metadata"
 
     alert_aqi_info = {
         **aqi_info,
@@ -508,15 +1063,28 @@ def _fetch_live_city_telemetry(base: Dict[str, Any], standard: str) -> Dict[str,
         "category": display_cls["category"],
     }
     alerts = _build_alerts(base["name"], alert_aqi_info, enriched_pollutants, [], "live")
-    if wx_json is None and wx_err:
+    if weather_mode == "unavailable" and weather_fallback_err:
         alerts.append({
             "id": "alert-weather-unavailable",
             "severity": "info",
             "kind": "system",
             "title": "Weather Dispersion Data Unavailable",
-            "message": f"Live air-quality readings are active, though meteorological context could not be retrieved ({wx_err}).",
+            "message": f"Live air-quality readings are active, though meteorological context could not be retrieved ({weather_fallback_err}).",
             "timestamp": datetime.now(timezone.utc).isoformat(),
         })
+
+    if weather_mode == "live" and weather_source == "Open-Meteo Weather API":
+        combined_data_source = "Open-Meteo Air Quality & Weather API (CAMS/ECMWF)"
+        desc_text = "Live gridded atmospheric composition and meteorological observations fetched from Open-Meteo."
+    elif weather_mode == "live":
+        combined_data_source = f"Open-Meteo Air Quality (CAMS/ECMWF) + {weather_source}"
+        desc_text = f"Live atmospheric composition from Open-Meteo paired with {weather_source}."
+    elif weather_mode == "forecast":
+        combined_data_source = "Open-Meteo Air Quality (CAMS/ECMWF) + MET Norway Locationforecast 2.0 (Forecast)"
+        desc_text = "Live atmospheric composition from Open-Meteo paired with MET Norway Locationforecast 2.0 meteorological forecast."
+    else:
+        combined_data_source = "Open-Meteo Air Quality API (CAMS/ECMWF)"
+        desc_text = "Live atmospheric composition from Open-Meteo (meteorological context unavailable)."
 
     who_ratio_str = (
         f"{round(((pm25 - 15.0) / 15.0) * 100)}% vs WHO 24h (15 µg/m³)"
@@ -531,7 +1099,12 @@ def _fetch_live_city_telemetry(base: Dict[str, Any], standard: str) -> Dict[str,
         "timezone": aq_json.get("timezone_abbreviation", "UTC"),
         "coords": base["coords"],
         "data_mode": "live",
-        "data_source": "Open-Meteo Air Quality & Weather API (CAMS/ECMWF)" if wx_json is not None else "Open-Meteo Air Quality API (CAMS/ECMWF)",
+        "data_source": combined_data_source,
+        "weather_mode": weather_mode,
+        "weather_source": weather_source,
+        "stations_source": stations_source,
+        "openaq_configured": openaq_meta.get("openaq_configured", False),
+        "openaq_status": openaq_meta.get("openaq_status", "not_configured"),
         "freshness": "Live Upstream Fetch",
         "lastUpdated": obs_time,
         "lastUpdatedLabel": obs_time.replace("T", " "),
@@ -547,7 +1120,7 @@ def _fetch_live_city_telemetry(base: Dict[str, Any], standard: str) -> Dict[str,
         "primaryPollutant": aqi_info["dominant_pollutant"] or "Unavailable",
         "whoComparison": who_ratio_str,
         "headline": f"Live {display_cls['category']} Air Quality",
-        "description": "Live gridded atmospheric composition and meteorological observations fetched from Open-Meteo.",
+        "description": desc_text,
         "weather": weather,
         "recommendations": _build_recommendations(display_aqi),
         "pollutants": enriched_pollutants,

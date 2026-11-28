@@ -867,6 +867,385 @@ class AeroPulseBackendTestCase(unittest.TestCase):
             self.assertEqual(del_res.status_code, 200)
             self.assertEqual(del_res.get_json()["deleted_id"], 99)
 
+    def test_met_norway_fallback_caching_and_resilience(self):
+        from datetime import datetime, timedelta, timezone
+        from email.utils import format_datetime
+        from unittest.mock import patch
+        import httpx
+        import config as app_config
+        import providers
+
+        providers.clear_met_norway_cache()
+
+        aq_payload = {
+            "latitude": 18.5,
+            "longitude": 73.9,
+            "timezone": "Asia/Kolkata",
+            "timezone_abbreviation": "IST",
+            "current": {
+                "time": "2026-11-28T17:30",
+                "interval": 3600,
+                "us_aqi": 92,
+                "pm2_5": 22.9,
+                "pm10": 23.5,
+                "carbon_monoxide": 375.0,
+                "nitrogen_dioxide": 5.1,
+                "sulphur_dioxide": 5.8,
+                "ozone": 130.0,
+            },
+        }
+        met_payload = {
+            "properties": {
+                "timeseries": [
+                    {
+                        "time": "2026-11-28T12:00:00Z",
+                        "data": {
+                            "instant": {
+                                "details": {
+                                    "air_pressure_at_sea_level": 1013.4,
+                                    "air_temperature": 26.3,
+                                    "relative_humidity": 52.0,
+                                    "wind_from_direction": 270.0,
+                                    "wind_speed": 2.5,
+                                }
+                            },
+                            "next_1_hours": {"summary": {"symbol_code": "partlycloudy_day"}},
+                        },
+                    }
+                ]
+            }
+        }
+        short_expires = format_datetime(datetime.now(timezone.utc) + timedelta(minutes=30), usegmt=True)
+        met_calls = []
+
+        class MetFallbackClient:
+            def __init__(self, *args, **kwargs):
+                self.init_headers = dict(kwargs.get("headers") or {})
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def get(self, url, params=None):
+                req = httpx.Request("GET", url)
+                if "air-quality-api" in url:
+                    return httpx.Response(200, json=aq_payload, request=req)
+                if "api.open-meteo.com" in url:
+                    return httpx.Response(429, json={"error": True, "reason": "Daily API request limit exceeded"}, request=req)
+                if "api.met.no" in url:
+                    met_calls.append({"params": dict(params or {}), "headers": dict(self.init_headers)})
+                    return httpx.Response(200, json=met_payload, headers={"Expires": short_expires}, request=req)
+                return httpx.Response(404, request=req)
+
+        try:
+            with patch.object(app_config.Config, "WEATHERAPI_KEY", ""), \
+                 patch.object(app_config.Config, "OPENAQ_API_KEY", ""), \
+                 patch("providers.httpx.Client", MetFallbackClient), \
+                 patch("providers.time.sleep"):
+                r1 = self.client.get("/api/aqi/current?city=pune&standard=epa&source=live")
+                self.assertEqual(r1.status_code, 200)
+                b1 = r1.get_json()
+                self.assertEqual(b1["data_mode"], "live")
+                self.assertEqual(b1["aqi"], 92)
+                self.assertEqual(b1["weather_mode"], "forecast")
+                self.assertIn("FORECAST", b1["weather_source"])
+                self.assertEqual(b1["weather"]["sourceType"], "forecast")
+                self.assertEqual(b1["weather"]["tempC"], 26.3)
+                self.assertEqual(b1["weather"]["humidity"], 52)
+                self.assertEqual(b1["weather"]["windSpeedKmh"], 9.0)
+                self.assertEqual(b1["weather"]["windSpeed"], "9.0 km/h")
+                self.assertEqual(b1["weather"]["windDirection"], "W")
+                self.assertEqual(b1["weather"]["pressure"], "1013.4 hPa")
+                self.assertIn("Partly Cloudy", b1["weather"]["condition"])
+                self.assertIn("Forecast", b1["weather"]["condition"])
+                self.assertEqual(len(met_calls), 1)
+                self.assertEqual(met_calls[0]["params"], {"lat": 18.5204, "lon": 73.8567})
+                self.assertEqual(met_calls[0]["headers"].get("User-Agent"), providers.MET_NORWAY_USER_AGENT)
+
+                # Repeat call must hit 6h non-Nordic cache even with short 30m Expires header
+                r2 = self.client.get("/api/aqi/current?city=pune&standard=epa&source=live")
+                self.assertEqual(r2.status_code, 200)
+                self.assertEqual(len(met_calls), 1)
+                self.assertEqual(r2.get_json()["weather"]["tempC"], 26.3)
+
+            # Verify non-Nordic >= 6h floor vs later Expires header
+            now_ts = 1_800_000_000.0
+            later_hdr = format_datetime(datetime.fromtimestamp(now_ts + 10 * 3600, tz=timezone.utc), usegmt=True)
+            shorter_hdr = format_datetime(datetime.fromtimestamp(now_ts + 1800, tz=timezone.utc), usegmt=True)
+            self.assertGreaterEqual(providers._compute_met_cache_expiry(now_ts, 18.5204, 73.8567, shorter_hdr) - now_ts, 6 * 3600)
+            self.assertAlmostEqual(providers._compute_met_cache_expiry(now_ts, 18.5204, 73.8567, later_hdr) - now_ts, 10 * 3600, delta=2.0)
+
+            # Verify 403 / timeout / malformed MET Norway responses degrade gracefully without hurting live AQI
+            for mode in ("http403", "timeout", "malformed"):
+                providers.clear_met_norway_cache()
+
+                class MetErrorClient:
+                    def __init__(self, *args, **kwargs):
+                        pass
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *args):
+                        return False
+
+                    def get(self, url, params=None):
+                        req = httpx.Request("GET", url)
+                        if "air-quality-api" in url:
+                            return httpx.Response(200, json=aq_payload, request=req)
+                        if "api.open-meteo.com" in url:
+                            return httpx.Response(429, json={"error": True, "reason": "Rate limit"}, request=req)
+                        if mode == "http403":
+                            return httpx.Response(403, text="Forbidden", request=req)
+                        if mode == "timeout":
+                            raise httpx.ReadTimeout("MET Norway timed out")
+                        return httpx.Response(200, json={"properties": {"timeseries": []}}, request=req)
+
+                with patch.object(app_config.Config, "WEATHERAPI_KEY", ""), \
+                     patch.object(app_config.Config, "OPENAQ_API_KEY", ""), \
+                     patch("providers.httpx.Client", MetErrorClient), \
+                     patch("providers.time.sleep"):
+                    res = self.client.get("/api/aqi/current?city=pune&standard=epa&source=live")
+                    self.assertEqual(res.status_code, 200)
+                    body = res.get_json()
+                    self.assertEqual(body["data_mode"], "live")
+                    self.assertEqual(body["aqi"], 92)
+                    self.assertEqual(body["weather_mode"], "unavailable")
+                    self.assertIsNone(body["weather"]["tempC"])
+                    self.assertTrue(any(a["id"] == "alert-weather-unavailable" for a in body["alerts"]))
+
+            # Optional WeatherAPI key priority (never leaks key on failure, falls back to MET Norway)
+            providers.clear_met_norway_cache()
+
+            class WeatherApiFailThenMetClient:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def get(self, url, params=None):
+                    req = httpx.Request("GET", url)
+                    if "air-quality-api" in url:
+                        return httpx.Response(200, json=aq_payload, request=req)
+                    if "api.open-meteo.com" in url:
+                        return httpx.Response(429, json={"error": True, "reason": "Rate limit"}, request=req)
+                    if "weatherapi.com" in url:
+                        return httpx.Response(500, text="WeatherAPI upstream error", request=req)
+                    if "api.met.no" in url:
+                        return httpx.Response(200, json=met_payload, headers={"Expires": short_expires}, request=req)
+                    return httpx.Response(404, request=req)
+
+            with patch.object(app_config.Config, "WEATHERAPI_KEY", "super-secret-wapi-key"), \
+                 patch.object(app_config.Config, "OPENAQ_API_KEY", ""), \
+                 patch("providers.httpx.Client", WeatherApiFailThenMetClient), \
+                 patch("providers.time.sleep"):
+                res_wapi = self.client.get("/api/aqi/current?city=pune&standard=epa&source=live")
+                self.assertEqual(res_wapi.status_code, 200)
+                b_wapi = res_wapi.get_json()
+                self.assertEqual(b_wapi["weather_mode"], "forecast")
+                self.assertNotIn("super-secret-wapi-key", str(b_wapi))
+        finally:
+            providers.clear_met_norway_cache()
+
+    def test_openaq_v3_stations_and_unconfigured_behavior(self):
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import patch
+        import httpx
+        import config as app_config
+
+        # 1. Without OPENAQ_API_KEY: live stations query stays honest and never converts demo stations to live
+        with patch.object(app_config.Config, "OPENAQ_API_KEY", ""):
+            res_unconf = self.client.get("/api/aqi/stations?city=pune&source=live")
+            self.assertEqual(res_unconf.status_code, 200)
+            b_unconf = res_unconf.get_json()
+            self.assertFalse(b_unconf["openaq_configured"])
+            self.assertEqual(b_unconf["station_provider"], "not_configured")
+            self.assertEqual(b_unconf["data_mode"], "unavailable")
+            self.assertTrue(all(st["aqi"] is None and st["data_mode"] == "unavailable" for st in b_unconf["stations"]))
+
+        # 2. With OPENAQ_API_KEY: verify X-API-Key header, LAT,LON order, Online/Stale classification, None missing pollutants
+        now_utc = datetime.now(timezone.utc)
+        fresh_ts = (now_utc - timedelta(hours=1)).isoformat()
+        stale_ts = (now_utc - timedelta(hours=10)).isoformat()
+        captured_calls = []
+
+        locations_payload = {
+            "results": [
+                {
+                    "id": 101,
+                    "name": "Shivajinagar Reference Station",
+                    "provider": {"name": "MPCB India"},
+                    "coordinates": {"latitude": 18.5308, "longitude": 73.8475},
+                    "sensors": [
+                        {"id": 1001, "parameter": {"name": "pm25", "units": "µg/m³"}},
+                        {"id": 1002, "parameter": {"name": "no2", "units": "µg/m³"}},
+                        {"id": 1003, "parameter": {"name": "so2", "units": "µg/m³"}},
+                    ],
+                },
+                {
+                    "id": 102,
+                    "name": "Bhosari Industrial Monitor",
+                    "provider": {"name": "CPCB India"},
+                    "coordinates": {"latitude": 18.6298, "longitude": 73.8414},
+                    "sensors": [
+                        {"id": 2001, "parameter": {"name": "pm25", "units": "µg/m³"}},
+                    ],
+                },
+            ]
+        }
+        latest_101 = {
+            "results": [
+                {"sensorsId": 1001, "value": 35.0, "datetime": {"utc": fresh_ts}},
+                {"sensorsId": 1002, "value": 40.0, "datetime": {"utc": fresh_ts}},
+            ]
+        }
+        latest_102 = {
+            "results": [
+                {"sensorsId": 2001, "value": 55.0, "datetime": {"utc": stale_ts}},
+            ]
+        }
+
+        class OpenAqMockClient:
+            def __init__(self, *args, **kwargs):
+                self.init_headers = dict(kwargs.get("headers") or {})
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def get(self, url, params=None):
+                req = httpx.Request("GET", url)
+                captured_calls.append({"url": url, "params": dict(params or {}), "headers": dict(self.init_headers)})
+                if url.endswith("/v3/locations"):
+                    return httpx.Response(200, json=locations_payload, request=req)
+                if url.endswith("/v3/locations/101/latest"):
+                    return httpx.Response(200, json=latest_101, request=req)
+                if url.endswith("/v3/locations/102/latest"):
+                    return httpx.Response(200, json=latest_102, request=req)
+                return httpx.Response(404, request=req)
+
+        with patch.object(app_config.Config, "OPENAQ_API_KEY", "secret-openaq-key-xyz"), \
+             patch("providers.httpx.Client", OpenAqMockClient):
+            res_live = self.client.get("/api/aqi/stations?city=pune&standard=epa&source=live")
+            self.assertEqual(res_live.status_code, 200)
+            b_live = res_live.get_json()
+            self.assertTrue(b_live["openaq_configured"])
+            self.assertEqual(b_live["station_provider"], "OpenAQ v3")
+            self.assertEqual(b_live["data_mode"], "live")
+            self.assertEqual(len(b_live["stations"]), 2)
+            self.assertNotIn("secret-openaq-key-xyz", str(b_live))
+
+            loc_call = captured_calls[0]
+            self.assertEqual(loc_call["headers"].get("X-API-Key"), "secret-openaq-key-xyz")
+            self.assertEqual(loc_call["params"].get("coordinates"), "18.5204,73.8567")
+            self.assertLessEqual(loc_call["params"].get("radius"), 25000)
+            self.assertLessEqual(loc_call["params"].get("limit"), 10)
+            self.assertNotIn("secret-openaq-key-xyz", str(loc_call["params"]))
+
+            st1, st2 = b_live["stations"]
+            self.assertEqual(st1["status"], "Online")
+            self.assertEqual(st1["data_mode"], "live")
+            self.assertEqual(st1["provider"], "MPCB India")
+            self.assertEqual(st1["pm25"], 35.0)
+            self.assertIsNotNone(st1["no2"])
+            self.assertIsNone(st1["so2"])
+            self.assertIsNone(st1["o3"])
+            self.assertIsNotNone(st1["aqi"])
+
+            self.assertEqual(st2["status"], "Stale")
+            self.assertEqual(st2["data_mode"], "stale")
+            self.assertEqual(st2["provider"], "CPCB India")
+            self.assertGreater(st2["freshnessHours"], 6.0)
+
+        # 3. OpenAQ 401/429 and malformed error handling without key leakage
+        for status_code, expected_tag in ((401, "auth_failed"), (429, "rate_limited")):
+            class OpenAqErrClient:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def get(self, url, params=None):
+                    return httpx.Response(status_code, text="error", request=httpx.Request("GET", url))
+
+            with patch.object(app_config.Config, "OPENAQ_API_KEY", "secret-openaq-key-xyz"), \
+                 patch("providers.httpx.Client", OpenAqErrClient):
+                res_err = self.client.get("/api/aqi/stations?city=pune&source=live")
+                self.assertEqual(res_err.status_code, 200)
+                b_err = res_err.get_json()
+                self.assertEqual(b_err["openaq_status"], expected_tag)
+                self.assertEqual(b_err["data_mode"], "unavailable")
+                self.assertNotIn("secret-openaq-key-xyz", str(b_err))
+
+    def test_database_health_status_distinction(self):
+        from contextlib import contextmanager
+        from unittest.mock import MagicMock, patch
+        import config as app_config
+
+        # 1. not_configured
+        with patch.object(app_config.Config, "DATABASE_URL", ""):
+            h = self.client.get("/health").get_json()
+            self.assertEqual(h["capabilities"]["database_status"], "not_configured")
+            self.assertFalse(h["capabilities"]["database_connected"])
+            dbh = self.client.get("/api/health/database")
+            self.assertEqual(dbh.status_code, 503)
+            self.assertEqual(dbh.get_json()["status"], "not_configured")
+
+        # 2. configured_unavailable
+        with patch.object(app_config.Config, "DATABASE_URL", "postgresql://user:secretpass@ep-demo.neon.tech/neondb"), \
+             patch("database.connection.get_db_connection", side_effect=RuntimeError("connection refused")):
+            h_down = self.client.get("/health")
+            self.assertEqual(h_down.status_code, 200)
+            caps_down = h_down.get_json()["capabilities"]
+            self.assertTrue(caps_down["database_configured"])
+            self.assertEqual(caps_down["database_status"], "configured_unavailable")
+            self.assertFalse(caps_down["database_connected"])
+
+            dbh_down = self.client.get("/api/health/database")
+            self.assertEqual(dbh_down.status_code, 503)
+            self.assertEqual(dbh_down.get_json()["status"], "configured_unavailable")
+            self.assertNotIn("secretpass", str(dbh_down.get_json()))
+
+        # 3. connected
+        mock_cursor = MagicMock()
+        mock_conn = MagicMock()
+        mock_conn.cursor.return_value.__enter__.return_value = mock_cursor
+        mock_cursor.fetchone.return_value = {"ok": 1}
+        mock_cursor.fetchall.return_value = [
+            {"table_name": "aqi_readings"},
+            {"table_name": "cities"},
+            {"table_name": "monitoring_stations"},
+            {"table_name": "pollutant_readings"},
+        ]
+
+        @contextmanager
+        def ok_conn():
+            yield mock_conn
+
+        with patch.object(app_config.Config, "DATABASE_URL", "postgresql://user:secretpass@ep-demo.neon.tech/neondb"), \
+             patch("database.connection.get_db_connection", side_effect=ok_conn):
+            h_ok = self.client.get("/health").get_json()["capabilities"]
+            self.assertTrue(h_ok["database_configured"])
+            self.assertEqual(h_ok["database_status"], "connected")
+            self.assertTrue(h_ok["database_connected"])
+            self.assertTrue(h_ok["database_schema_ready"])
+
+            dbh_ok = self.client.get("/api/health/database")
+            self.assertEqual(dbh_ok.status_code, 200)
+            self.assertEqual(dbh_ok.get_json()["status"], "connected")
+
 
 if __name__ == "__main__":
     unittest.main()

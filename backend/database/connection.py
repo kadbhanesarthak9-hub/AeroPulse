@@ -150,6 +150,7 @@ def check_database_health() -> Dict[str, Any]:
     """Execute SELECT 1 and verify expected schema tables without leaking credentials."""
     if not is_database_configured():
         return {
+            "status": "not_configured",
             "configured": False,
             "connected": False,
             "select_1": None,
@@ -177,9 +178,11 @@ def check_database_health() -> Dict[str, Any]:
                 )
                 tables = [r["table_name"] for r in cur.fetchall()]
         elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        is_connected = select_ok == 1
         return {
+            "status": "connected" if is_connected else "configured_unavailable",
             "configured": True,
-            "connected": select_ok == 1,
+            "connected": is_connected,
             "select_1": select_ok,
             "latency_ms": elapsed_ms,
             "tables_present": tables,
@@ -188,6 +191,7 @@ def check_database_health() -> Dict[str, Any]:
     except Exception as exc:
         elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
         return {
+            "status": "configured_unavailable",
             "configured": True,
             "connected": False,
             "select_1": None,
