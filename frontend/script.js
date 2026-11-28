@@ -36,6 +36,7 @@ const AeroApp = {
   activeSection: 'overview',
   activeRange: '24h',
   activeHealthTab: 'general',
+  selectedPollutantId: 'pm25',
   mapFilter: 'all',
   theme: 'dark',
   leafletMap: null,
@@ -50,6 +51,7 @@ const AeroApp = {
     forecastAqi: null,
     pmTrend: null,
     diurnalCycle: null,
+    subIndexBreakdown: null,
     comparisonRadar: null,
     stationHistory: null
   },
@@ -690,6 +692,9 @@ const AeroApp = {
     const pointer = document.getElementById('aqiSpectrumPointer');
 
     aqiValEl.textContent = data.aqi !== null && data.aqi !== undefined ? data.aqi : 'N/A';
+    aqiValEl.style.color = (data.aqi !== null && data.aqi !== undefined)
+      ? (data.statusColor || 'var(--ap-ink)')
+      : 'var(--ap-muted)';
     aqiUnitEl.textContent = stdMeta.unit;
     aqiBadge.className = `aqi-badge ${data.statusClass}`;
     aqiBadge.textContent = data.status;
@@ -700,14 +705,16 @@ const AeroApp = {
     document.getElementById('overviewWhoComparison').textContent = data.whoComparison || 'Unavailable';
 
     if (circle) {
+      const arcLength = 251.2;
+      circle.setAttribute('stroke-dasharray', String(arcLength));
       if (data.aqi === null || data.aqi === undefined) {
-        circle.setAttribute('stroke-dasharray', '0, 300');
+        circle.setAttribute('stroke-dashoffset', String(arcLength));
         circle.setAttribute('stroke', '#94a3b8');
       } else {
-        const clamped = Math.min(data.aqi, stdMeta.maxScale);
-        const dash = Math.max(14, Math.round((clamped / stdMeta.maxScale) * 245));
-        circle.setAttribute('stroke-dasharray', `${dash}, 300`);
-        circle.setAttribute('stroke', this._aqiStrokeColor(data.aqi, data.standard));
+        const ratio = Math.min(1, Math.max(0, data.aqi / stdMeta.maxScale));
+        const offset = Math.round((arcLength * (1 - ratio)) * 10) / 10;
+        circle.setAttribute('stroke-dashoffset', String(offset));
+        circle.setAttribute('stroke', 'url(#aqiGaugeSpectrum)');
       }
     }
 
@@ -832,6 +839,8 @@ const AeroApp = {
     const container = document.getElementById('quickPollutantsGrid');
     if (!container) return;
     const order = ['pm25', 'pm10', 'no2', 'so2', 'co', 'o3'];
+    if (!order.includes(this.selectedPollutantId)) this.selectedPollutantId = 'pm25';
+
     container.innerHTML = order.map(k => {
       const p = data.pollutants[k];
       if (!p) return '';
@@ -842,14 +851,19 @@ const AeroApp = {
         ? `${p.trendDelta > 0 ? '↑ +' : (p.trendDelta < 0 ? '↓ ' : '→ ')}${p.trendDelta} ${p.unit}`
         : 'Trend unavailable';
       const trendClr = p.trendDirection === 'up' ? 'var(--ap-coral)' : (p.trendDirection === 'down' ? 'var(--ap-teal)' : 'var(--ap-muted)');
+      const subIdx = data.subIndices ? data.subIndices[k] : undefined;
+      const isSelected = this.selectedPollutantId === k;
 
       return `
-        <div class="quick-pollutant-card">
+        <div class="quick-pollutant-card ${isSelected ? 'is-selected' : ''}" role="button" tabindex="0" data-pollutant-key="${k}" aria-pressed="${isSelected}">
           <div class="qp-accent-bar" style="background:${accent};"></div>
           <div>
             <div class="qp-header">
               <span class="qp-symbol">${p.symbol}</span>
-              <span class="qp-status-chip" style="color:${accent};">${p.status}</span>
+              <div class="qp-badges">
+                ${subIdx !== undefined ? `<span class="qp-subindex-chip">Idx ${subIdx}</span>` : ''}
+                <span class="qp-status-chip" style="color:${accent};">${p.status}</span>
+              </div>
             </div>
             <div class="qp-val-row">
               <span class="qp-val">${hasVal ? p.value : 'N/A'}</span>
@@ -864,6 +878,55 @@ const AeroApp = {
         </div>
       `;
     }).join('');
+
+    const selectPollutant = (key) => {
+      this.selectedPollutantId = key;
+      container.querySelectorAll('.quick-pollutant-card').forEach(card => {
+        const active = card.getAttribute('data-pollutant-key') === key;
+        card.classList.toggle('is-selected', active);
+        card.setAttribute('aria-pressed', active ? 'true' : 'false');
+      });
+      this.renderSelectedPollutantInspector(data);
+    };
+
+    container.querySelectorAll('.quick-pollutant-card').forEach(card => {
+      const key = card.getAttribute('data-pollutant-key');
+      card.addEventListener('click', () => selectPollutant(key));
+      card.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          selectPollutant(key);
+        }
+      });
+    });
+
+    this.renderSelectedPollutantInspector(data);
+  },
+
+  renderSelectedPollutantInspector(data) {
+    const el = document.getElementById('selectedPollutantInspector');
+    if (!el || !data?.pollutants) return;
+    const key = this.selectedPollutantId || 'pm25';
+    const p = data.pollutants[key];
+    if (!p) {
+      el.classList.add('hidden');
+      return;
+    }
+    el.classList.remove('hidden');
+    const hasVal = p.value !== null && p.value !== undefined;
+    const subIdx = data.subIndices ? data.subIndices[key] : undefined;
+    const stdLabel = (data.standard || this.settings.aqiStandard || 'epa').toUpperCase();
+    el.innerHTML = `
+      <div class="spi-main">
+        <span class="qp-subindex-chip">${this.escapeHtml(p.symbol)} • ${this.escapeHtml(p.name)}</span>
+        <span class="text-muted">${this.escapeHtml(p.impact || 'Ambient pollutant telemetry')}</span>
+      </div>
+      <div class="spi-metrics">
+        <span>Concentration: <strong>${hasVal ? `${p.value} ${this.escapeHtml(p.unit)}` : 'Unavailable'}</strong></span>
+        <span>Threshold Ratio: <strong>${hasVal && p.percent !== null ? `${p.percent}% of ${p.limit} ${this.escapeHtml(p.unit)}` : 'Unavailable'}</strong></span>
+        <span>${stdLabel} Sub-Index: <strong>${subIdx !== undefined ? subIdx : 'N/A'}</strong></span>
+      </div>
+    `;
   },
 
   renderDetailedPollutantsGrid(data) {
@@ -1360,7 +1423,7 @@ const AeroApp = {
     document.getElementById('kpiPrimaryEmission').textContent = this.activeCityData?.primaryPollutant || 'Unavailable';
     document.getElementById('kpiDriverCaption').textContent = `Active city: ${this.activeCityData?.name || ''}`;
 
-    ['historicalAqi', 'forecastAqi', 'pmTrend', 'diurnalCycle'].forEach(k => {
+    ['historicalAqi', 'forecastAqi', 'pmTrend', 'diurnalCycle', 'subIndexBreakdown'].forEach(k => {
       if (this.charts[k]) { this.charts[k].destroy(); this.charts[k] = null; }
     });
 
@@ -1439,6 +1502,41 @@ const AeroApp = {
           }]
         },
         options: this._chartThemeOptions('µg/m³')
+      });
+    }
+
+    const ctxSub = document.getElementById('subIndexBreakdownChart');
+    if (ctxSub) {
+      const cityData = this.activeCityData || window.AeroDataService.buildLocalCityTelemetry(this.currentCityId, this.settings.aqiStandard);
+      const std = cityData.standard || this.settings.aqiStandard || 'epa';
+      const stdMeta = window.AeroAqiEngine.standardMeta(std);
+      const subPill = document.getElementById('subIndexStandardPill');
+      const subSub = document.getElementById('subIndexChartSub');
+      if (subPill) subPill.textContent = stdMeta.unit;
+      if (subSub) subSub.textContent = `${cityData.name} • Sub-index contribution under ${stdMeta.label}`;
+
+      const order = ['pm25', 'pm10', 'no2', 'so2', 'co', 'o3'];
+      const subLabels = ['PM2.5', 'PM10', 'NO₂', 'SO₂', 'CO', 'O₃'];
+      const subValues = order.map(k => {
+        const v = cityData.subIndices ? cityData.subIndices[k] : undefined;
+        return (v !== null && v !== undefined) ? v : null;
+      });
+      const subColors = subValues.map(v =>
+        v !== null ? window.AeroAqiEngine.classify(v, std).color : '#64748b'
+      );
+
+      this.charts.subIndexBreakdown = new Chart(ctxSub, {
+        type: 'bar',
+        data: {
+          labels: subLabels,
+          datasets: [{
+            label: `Sub-Index (${stdMeta.unit})`,
+            data: subValues,
+            backgroundColor: subColors,
+            borderRadius: 6
+          }]
+        },
+        options: this._chartThemeOptions()
       });
     }
   },
@@ -2170,6 +2268,15 @@ const AeroApp = {
     }
   },
 
+  syncTempUnitUI() {
+    const unit = this.settings.tempUnit === 'fahrenheit' ? 'fahrenheit' : 'celsius';
+    const lbl = document.getElementById('topbarTempUnitLabel');
+    if (lbl) lbl.textContent = unit === 'fahrenheit' ? '°F' : '°C';
+    document.querySelectorAll('input[name="tempUnit"]').forEach(r => {
+      r.checked = r.value === unit;
+    });
+  },
+
   bindSettingsControls() {
     const defaultCitySelect = document.getElementById('defaultCitySelect');
     const dataSourceSelect = document.getElementById('dataSourceModeSelect');
@@ -2206,9 +2313,7 @@ const AeroApp = {
       if (stdCaption) stdCaption.textContent = window.AeroAqiEngine.standardMeta(this.settings.aqiStandard).label + ' active across dashboard & comparisons.';
       if (slider) slider.value = String(this.settings.alertThreshold ?? 100);
       if (sliderVal) sliderVal.textContent = `AQI > ${this.settings.alertThreshold ?? 100}`;
-      document.querySelectorAll('input[name="tempUnit"]').forEach(r => {
-        r.checked = r.value === (this.settings.tempUnit || 'celsius');
-      });
+      this.syncTempUnitUI();
       document.querySelectorAll('input[name="settingsTheme"]').forEach(r => {
         r.checked = r.value === this.theme;
       });
@@ -2218,6 +2323,14 @@ const AeroApp = {
       if (saveChatToggle) saveChatToggle.checked = Boolean(this.settings.saveChatSession);
     };
     syncControlsFromState();
+
+    document.getElementById('topbarTempUnitBtn')?.addEventListener('click', () => {
+      this.settings.tempUnit = this.settings.tempUnit === 'fahrenheit' ? 'celsius' : 'fahrenheit';
+      this.persistSettings();
+      this.syncTempUnitUI();
+      if (this.activeCityData) this.renderCommandCentre(this.activeCityData);
+      this.showToast(`Temperature units set to ${this.settings.tempUnit === 'fahrenheit' ? 'Fahrenheit (°F)' : 'Celsius (°C)'}.`, 'info');
+    });
 
     defaultCitySelect?.addEventListener('change', async (e) => {
       const nextCity = e.target.value;
@@ -2261,6 +2374,7 @@ const AeroApp = {
       r.addEventListener('change', async (e) => {
         this.settings.tempUnit = e.target.value;
         this.persistSettings();
+        this.syncTempUnitUI();
         await this.loadCityData(this.currentCityId);
         this.showToast(`Temperature units set to ${e.target.value === 'fahrenheit' ? 'Fahrenheit (°F)' : 'Celsius (°C)'}.`, 'info');
       });

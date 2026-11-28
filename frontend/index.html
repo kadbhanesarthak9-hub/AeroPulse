@@ -80,9 +80,17 @@
         </div>
 
         <div class="demo-badge-wrap" id="demoBadgeWrap" role="button" tabindex="0" title="Click for data source details">
-          <span class="demo-tag" id="topbarModeTag">DEMO DATA</span>
-          <span class="demo-tag-sub" id="topbarModeSub">Simulated</span>
+          <span class="aqi-pulse-dot" id="topbarPulseDot" aria-hidden="true"></span>
+          <div class="demo-badge-text">
+            <span class="demo-tag" id="topbarModeTag">DEMO DATA</span>
+            <span class="demo-tag-sub" id="topbarModeSub">Simulated</span>
+          </div>
         </div>
+
+        <button type="button" class="topbar-pill-btn" id="topbarTempUnitBtn" aria-label="Toggle Celsius or Fahrenheit" title="Toggle Celsius / Fahrenheit">
+          <i data-lucide="thermometer"></i>
+          <span id="topbarTempUnitLabel">°C</span>
+        </button>
 
         <button type="button" class="icon-btn" id="themeToggleBtn" aria-label="Switch color theme" title="Toggle Light / Dark theme">
           <i data-lucide="sun" id="themeToggleIcon"></i>
@@ -205,12 +213,36 @@
                 </div>
 
                 <div class="aqi-display-row">
-                  <div class="aqi-score-container">
-                    <svg viewBox="0 0 120 120" class="circular-chart" aria-hidden="true">
-                      <path d="M18 102 A 50 50 0 1 1 102 102" fill="none" stroke="rgba(255,255,255,0.18)" stroke-width="9" stroke-linecap="round"/>
-                      <path class="circle-fill" id="aqiCircleProgress" stroke-dasharray="0, 300" d="M18 102 A 50 50 0 1 1 102 102" fill="none" stroke="#b8f1dd" stroke-width="9" stroke-linecap="round"/>
+                  <div class="aqi-score-container aqi-gauge-wrap">
+                    <svg viewBox="0 0 200 122" class="circular-chart aqi-gauge-svg" role="img" aria-label="Air Quality Index gauge">
+                      <defs>
+                        <linearGradient id="aqiGaugeSpectrum" x1="0%" y1="0%" x2="100%" y2="0%">
+                          <stop offset="0%" stop-color="#10B981" />
+                          <stop offset="35%" stop-color="#F59E0B" />
+                          <stop offset="68%" stop-color="#F97316" />
+                          <stop offset="100%" stop-color="#EF4444" />
+                        </linearGradient>
+                      </defs>
+                      <path
+                        d="M 20 102 A 80 80 0 0 1 180 102"
+                        fill="none"
+                        stroke="var(--ap-track)"
+                        stroke-width="14"
+                        stroke-linecap="round"
+                      />
+                      <path
+                        class="circle-fill aqi-gauge-arc"
+                        id="aqiCircleProgress"
+                        d="M 20 102 A 80 80 0 0 1 180 102"
+                        fill="none"
+                        stroke="url(#aqiGaugeSpectrum)"
+                        stroke-width="14"
+                        stroke-linecap="round"
+                        stroke-dasharray="251.2"
+                        stroke-dashoffset="251.2"
+                      />
                     </svg>
-                    <div class="aqi-number-inner">
+                    <div class="aqi-number-inner aqi-score-readout">
                       <span class="aqi-value" id="overviewAqiValue">—</span>
                       <span class="aqi-unit" id="overviewAqiUnit">US AQI</span>
                     </div>
@@ -278,11 +310,12 @@
             <div class="section-title-row">
               <div>
                 <h2 class="block-heading">Pollutant Intelligence (Physical Concentrations)</h2>
-                <span class="card-sub">Measured mass/gas concentrations (µg/m³, ppb, ppm) — distinct from the composite AQI index above</span>
+                <span class="card-sub">Measured mass/gas concentrations (µg/m³, ppb, ppm) — click a card to inspect threshold ratio &amp; sub-index</span>
               </div>
               <button class="link-btn" data-target="monitoring">Deep-Dive Live Intelligence &rsaquo;</button>
             </div>
             <div class="pollutants-quick-grid" id="quickPollutantsGrid"></div>
+            <div class="selected-pollutant-inspector" id="selectedPollutantInspector"></div>
 
             <!-- 3-Column Bento: Weather + Insights + Alerts -->
             <div class="command-trio-grid">
@@ -533,6 +566,17 @@
                   <span class="badge-subtle">Diurnal Cycle</span>
                 </div>
                 <div class="chart-canvas-container"><canvas id="diurnalCycleChart"></canvas></div>
+              </div>
+
+              <div class="card chart-card chart-card-wide">
+                <div class="card-header">
+                  <div>
+                    <h2 class="card-title">Pollutant Sub-Index Breakdown</h2>
+                    <span class="card-sub" id="subIndexChartSub">Relative sub-index contribution across monitored criteria pollutants</span>
+                  </div>
+                  <span class="data-mode-pill historical" id="subIndexStandardPill">US EPA</span>
+                </div>
+                <div class="chart-canvas-container"><canvas id="subIndexBreakdownChart"></canvas></div>
               </div>
             </div>
           </section>
