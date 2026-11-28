@@ -29,18 +29,38 @@ class DatabaseUnavailableError(RuntimeError):
     """Raised when PostgreSQL cannot be reached or times out."""
 
 
+def _strip_matching_quotes(val: str) -> str:
+    s = val.strip()
+    while len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "'" and s[-1] == "'")):
+        s = s[1:-1].strip()
+    return s
+
+
 def _normalize_conninfo(raw_url: Optional[str]) -> str:
-    """Trim whitespace/accidental quotes and enforce sslmode=require for Neon hosts."""
-    cleaned = (raw_url or "").strip()
-    if len(cleaned) >= 2 and ((cleaned[0] == '"' and cleaned[-1] == '"') or (cleaned[0] == "'" and cleaned[-1] == "'")):
-        cleaned = cleaned[1:-1].strip()
+    """
+    Normalize DATABASE_URL cleanly without modifying secrets:
+    - Trims whitespace and matching outer quotes
+    - Strips accidental 'DATABASE_URL=' or 'psql ' copy-paste prefixes
+    - Removes unsupported ORM-only query parameters (e.g. pgbouncer=true)
+    - Ensures sslmode=require for Neon hosts
+    """
+    cleaned = _strip_matching_quotes(raw_url or "")
+    if cleaned.startswith("DATABASE_URL="):
+        cleaned = _strip_matching_quotes(cleaned[len("DATABASE_URL="):])
+    if cleaned.lower().startswith("psql "):
+        cleaned = _strip_matching_quotes(cleaned[5:])
     if not cleaned:
         return ""
     try:
         parsed = urllib.parse.urlparse(cleaned)
-        host = (parsed.hostname or "").lower()
-        if host.endswith(".neon.tech") and "sslmode=" not in (parsed.query or "").lower():
-            new_query = f"{parsed.query}&sslmode=require" if parsed.query else "sslmode=require"
+        if parsed.scheme in ("postgres", "postgresql"):
+            host = (parsed.hostname or "").lower()
+            raw_pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+            unsupported_uri_keys = {"pgbouncer", "connection_limit", "pool_timeout"}
+            qparams = [(k, v) for (k, v) in raw_pairs if k.lower() not in unsupported_uri_keys]
+            if host.endswith(".neon.tech") and not any(k.lower() == "sslmode" for k, _ in qparams):
+                qparams.append(("sslmode", "require"))
+            new_query = urllib.parse.urlencode(qparams)
             cleaned = urllib.parse.urlunparse((
                 parsed.scheme,
                 parsed.netloc,
@@ -84,6 +104,12 @@ def _sanitize_db_error(exc: Exception) -> str:
     msg = str(exc).lower()
     if "pooltimeout" in exc_name.lower() or "pooltimeout" in msg:
         return "PoolTimeout"
+    if "invalid connection option" in msg:
+        return f"{exc_name}: invalid connection option"
+    if "invalid uri query parameter" in msg:
+        return f"{exc_name}: invalid URI query parameter"
+    if 'missing "="' in msg or "invalid dsn" in msg:
+        return f"{exc_name}: invalid DSN format"
     if "authentication failed" in msg or "password" in msg or "28p01" in msg:
         return f"{exc_name}: authentication failed"
     if "timeout expired" in msg or "timed out" in msg:
@@ -129,8 +155,12 @@ def init_db_pool():
         if _POOL is not None:
             _close_pool_unlocked()
 
+        from psycopg.conninfo import conninfo_to_dict
         from psycopg.rows import dict_row
         from psycopg_pool import ConnectionPool
+
+        # Fail fast on malformed DSN/URI strings instead of blocking on PoolTimeout
+        conninfo_to_dict(conninfo)
 
         min_size = max(0, int(getattr(Config, "DB_POOL_MIN_SIZE", 0)))
         max_size = max(min_size + 1, min(8, int(getattr(Config, "DB_POOL_MAX_SIZE", 4))))

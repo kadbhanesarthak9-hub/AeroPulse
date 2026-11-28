@@ -1255,15 +1255,27 @@ class AeroPulseBackendTestCase(unittest.TestCase):
 
         db_conn.close_db_pool()
         try:
-            # 1. Connection string normalization (strips quotes & ensures sslmode=require for Neon)
+            # 1. Connection string normalization (strips quotes, psql/env prefixes, unsupported query keys, adds sslmode)
             self.assertEqual(
                 db_conn._normalize_conninfo('  "postgresql://neondb_owner:pass@ep-demo-pooler.us-east-2.aws.neon.tech/neondb"  '),
                 "postgresql://neondb_owner:pass@ep-demo-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require",
             )
             self.assertEqual(
-                db_conn._normalize_conninfo("postgresql://user:pass@ep-demo-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require"),
+                db_conn._normalize_conninfo("psql 'postgresql://user:pass@ep-demo-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require&pgbouncer=true'"),
                 "postgresql://user:pass@ep-demo-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require",
             )
+            self.assertEqual(
+                db_conn._normalize_conninfo("DATABASE_URL=postgresql://user:pass@ep-demo-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require"),
+                "postgresql://user:pass@ep-demo-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require",
+            )
+
+            # Fail-fast validation on truly malformed DSN (no 15s PoolTimeout hang, no secret leak)
+            with patch.object(app_config.Config, "DATABASE_URL", "not-a-valid-dsn-secret999"):
+                bad_health = db_conn.check_database_health()
+                self.assertEqual(bad_health["status"], "configured_unavailable")
+                self.assertFalse(bad_health["connected"])
+                self.assertIn("invalid DSN format", bad_health["error"])
+                self.assertNotIn("secret999", str(bad_health))
 
             # 2. Pool configuration checks (Neon serverless pre-ping, idle recycle < 300s, >= 10s timeouts, keepalives)
             captured_pool_kwargs = {}
