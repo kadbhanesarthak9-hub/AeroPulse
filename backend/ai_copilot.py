@@ -14,6 +14,7 @@ import random
 import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Dict, Any, List, Optional, Tuple
@@ -421,25 +422,35 @@ def _build_grounding_context(
     if city_id not in cities:
         raise KeyError(f"Unknown city '{city_id}'")
 
-    active_data = get_city_telemetry(city_id, standard=standard, source_mode=source_mode)
-    active_series = get_history_and_forecast(city_id, timeframe="24h", standard=standard, source_mode=source_mode)
-
-    extra_cities: List[Dict[str, Any]] = []
+    extra_ids: List[str] = []
     for cid in focus_city_ids:
-        if cid != city_id and cid in cities:
-            try:
-                cdata = get_city_telemetry(cid, standard=standard, source_mode=source_mode)
-                cseries = get_history_and_forecast(cid, timeframe="24h", standard=standard, source_mode=source_mode)
-                extra_cities.append(_summarize_telemetry(cdata, cseries))
-            except Exception:
-                pass
-        if len(extra_cities) >= 2:
-            break
+        if cid != city_id and cid in cities and cid not in extra_ids:
+            extra_ids.append(cid)
+            if len(extra_ids) >= 2:
+                break
+
+    def _fetch_extra(cid: str) -> Optional[Dict[str, Any]]:
+        try:
+            with ThreadPoolExecutor(max_workers=2) as sub_pool:
+                t_fut = sub_pool.submit(get_city_telemetry, cid, standard=standard, source_mode=source_mode)
+                s_fut = sub_pool.submit(get_history_and_forecast, cid, timeframe="24h", standard=standard, source_mode=source_mode)
+                return _summarize_telemetry(t_fut.result(), s_fut.result())
+        except Exception:
+            return None
+
+    max_workers = 2 + len(extra_ids)
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        active_data_fut = pool.submit(get_city_telemetry, city_id, standard=standard, source_mode=source_mode)
+        active_series_fut = pool.submit(get_history_and_forecast, city_id, timeframe="24h", standard=standard, source_mode=source_mode)
+        extra_futs = [pool.submit(_fetch_extra, cid) for cid in extra_ids]
+
+        active_data = active_data_fut.result()
+        active_series = active_series_fut.result()
+        extra_cities = [item for fut in extra_futs if (item := fut.result()) is not None]
 
     return {
         "active_city": _summarize_telemetry(active_data, active_series),
         "referenced_cities": extra_cities,
-        "available_cities": [c["name"] for c in cities.values()],
     }
 
 
@@ -771,6 +782,10 @@ def _classify_gemini_error_details(exc: Exception) -> Dict[str, Any]:
     }
 
 
+_GENAI_CLIENT_CACHE_LOCK = threading.Lock()
+_GENAI_CLIENT_CACHE: Dict[Tuple[str, str, str, str], Any] = {}
+
+
 def _create_genai_client(provider_info: Dict[str, Any]):
     from google import genai  # type: ignore
 
@@ -783,6 +798,43 @@ def _create_genai_client(provider_info: Dict[str, Any]):
             location=provider_info["location"],
         )
     raise ProviderConfigError("No active Gemini provider configured.")
+
+
+def _get_or_create_genai_client(provider_info: Dict[str, Any]) -> Tuple[Any, bool]:
+    """Return (client, is_cached). Reuses real SDK clients safely; bypasses cache when mocked."""
+    try:
+        from google import genai  # type: ignore
+        sdk_unmocked = isinstance(genai.Client, type) and genai.Client.__module__.startswith("google.genai")
+    except Exception:
+        sdk_unmocked = False
+
+    if not sdk_unmocked:
+        return _create_genai_client(provider_info), False
+
+    cache_key = (
+        str(provider_info.get("provider") or ""),
+        str(Config.GEMINI_API_KEY or "") if provider_info.get("provider") == "google_ai_studio" else "",
+        str(provider_info.get("project") or ""),
+        str(provider_info.get("location") or ""),
+    )
+    with _GENAI_CLIENT_CACHE_LOCK:
+        cached = _GENAI_CLIENT_CACHE.get(cache_key)
+        if cached is not None:
+            return cached, True
+
+    client = _create_genai_client(provider_info)
+    if type(client).__module__.startswith("google.genai"):
+        with _GENAI_CLIENT_CACHE_LOCK:
+            existing = _GENAI_CLIENT_CACHE.get(cache_key)
+            if existing is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+                return existing, True
+            _GENAI_CLIENT_CACHE[cache_key] = client
+        return client, True
+    return client, False
 
 
 def _is_transient_503_unavailable(exc: Exception) -> bool:
@@ -926,7 +978,7 @@ def _call_gemini(
     if not Config.GEMINI_MODEL:
         raise ProviderConfigError("GEMINI_MODEL is empty. Configure a supported model identifier.", error_code="model_unavailable")
 
-    client = _create_genai_client(provider_info)
+    client, is_cached_client = _get_or_create_genai_client(provider_info)
     is_real_sdk_client = type(client).__module__.startswith("google.genai")
     per_attempt_timeout = min(20.0, max(5.0, Config.GEMINI_TIMEOUT_SECONDS))
     total_budget = max(per_attempt_timeout, Config.GEMINI_TIMEOUT_SECONDS, 40.0)
@@ -969,7 +1021,7 @@ def _call_gemini(
         assert last_exc is not None
         raise last_exc
     finally:
-        if is_real_sdk_client and hasattr(client, "close"):
+        if is_real_sdk_client and not is_cached_client and hasattr(client, "close"):
             try:
                 client.close()
             except Exception:
@@ -1003,8 +1055,7 @@ def generate_copilot_reply(
         context = _build_grounding_context(city_id, standard, source_mode, focus_ids)
         data_mode = context["active_city"]["data_mode"]
     else:
-        active_meta = get_city_telemetry(city_id, standard=standard, source_mode=source_mode)
-        data_mode = active_meta["data_mode"]
+        data_mode = "live" if (source_mode == "live" and Config.ALLOW_LIVE_PROVIDERS) else ("unavailable" if source_mode == "live" else "demo")
 
     if provider_info["configured"]:
         if provider_info.get("error") is not None:

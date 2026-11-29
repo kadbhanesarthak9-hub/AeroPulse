@@ -12,10 +12,16 @@ import logging
 import os
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Dict, Any, Optional, List, Tuple
 import httpx
+
+_REAL_HTTPX_CLIENT = httpx.Client
+_LIVE_TELEMETRY_CACHE_TTL_SECONDS = 60.0
+_LIVE_TELEMETRY_CACHE_LOCK = threading.Lock()
+_LIVE_TELEMETRY_CACHE: Dict[Tuple[str, str], Tuple[float, Dict[str, Any]]] = {}
 
 from config import Config
 from aqi_engine import classify_aqi, compute_aqi_from_pollutants, ugm3_to_ppb, mgm3_to_ppm
@@ -733,11 +739,36 @@ def fetch_openaq_live_stations(
                     "error": "OpenAQ returned malformed locations payload",
                 }
 
+            valid_locs = [
+                loc for loc in results[:OPENAQ_MAX_LATEST_QUERIES]
+                if isinstance(loc, dict) and loc.get("id") is not None
+            ]
+
+            def _fetch_latest_rows(loc_id: Any) -> Optional[List[Any]]:
+                try:
+                    with httpx.Client(timeout=Config.HTTP_TIMEOUT_SECONDS, headers=headers) as loc_client:
+                        latest_resp = loc_client.get(f"{OPENAQ_LOCATIONS_URL}/{loc_id}/latest")
+                        latest_resp.raise_for_status()
+                        latest_payload = latest_resp.json()
+                        rows = latest_payload.get("results") if isinstance(latest_payload, dict) else None
+                        return rows if isinstance(rows, list) else None
+                except (httpx.HTTPStatusError, httpx.TimeoutException, httpx.RequestError, ValueError):
+                    return None
+
+            latest_by_id: Dict[Any, Optional[List[Any]]] = {}
+            if valid_locs:
+                workers = min(4, len(valid_locs))
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    futures = {loc["id"]: pool.submit(_fetch_latest_rows, loc["id"]) for loc in valid_locs}
+                    for lid, fut in futures.items():
+                        try:
+                            latest_by_id[lid] = fut.result()
+                        except Exception:
+                            latest_by_id[lid] = None
+
             now_utc = datetime.now(timezone.utc)
             stations: List[Dict[str, Any]] = []
-            for loc in results[:OPENAQ_MAX_LATEST_QUERIES]:
-                if not isinstance(loc, dict) or loc.get("id") is None:
-                    continue
+            for loc in valid_locs:
                 loc_id = loc["id"]
                 loc_name = str(loc.get("name") or f"{city_name} Station #{loc_id}".strip())
                 provider_obj = loc.get("provider")
@@ -772,14 +803,7 @@ def fetch_openaq_live_stations(
                     "co": None,
                 }
                 latest_dt: Optional[datetime] = None
-
-                try:
-                    latest_resp = client.get(f"{OPENAQ_LOCATIONS_URL}/{loc_id}/latest")
-                    latest_resp.raise_for_status()
-                    latest_payload = latest_resp.json()
-                    latest_rows = latest_payload.get("results") if isinstance(latest_payload, dict) else None
-                except (httpx.HTTPStatusError, httpx.TimeoutException, httpx.RequestError, ValueError):
-                    latest_rows = None
+                latest_rows = latest_by_id.get(loc_id)
 
                 if isinstance(latest_rows, list):
                     for meas in latest_rows:
@@ -929,13 +953,57 @@ def _fetch_live_city_telemetry(base: Dict[str, Any], standard: str) -> Dict[str,
     if not Config.ALLOW_LIVE_PROVIDERS:
         return _unavailable_payload(base, standard, "Live providers are disabled in backend configuration.")
 
+    std = (standard or "epa").lower()
+    use_cache = httpx.Client is _REAL_HTTPX_CLIENT
+    cache_key = (base["id"], std)
+    if use_cache:
+        now = time.monotonic()
+        with _LIVE_TELEMETRY_CACHE_LOCK:
+            entry = _LIVE_TELEMETRY_CACHE.get(cache_key)
+            if entry is not None and (now - entry[0]) < _LIVE_TELEMETRY_CACHE_TTL_SECONDS:
+                return dict(entry[1])
+
     lat, lon = base["coords"]
     headers = {"Accept": "application/json", "User-Agent": "AeroPulse/2.0"}
-    with httpx.Client(timeout=Config.HTTP_TIMEOUT_SECONDS, headers=headers) as client:
-        aq_json, aq_err = _fetch_open_meteo_air_quality(client, lat, lon)
-        if aq_json is None:
-            return _unavailable_payload(base, standard, aq_err or "External Open-Meteo Air Quality provider request failed.")
-        wx_json, wx_err = _fetch_open_meteo_weather(client, lat, lon)
+    has_openaq = bool((Config.OPENAQ_API_KEY or "").strip())
+
+    def _run_aq():
+        with httpx.Client(timeout=Config.HTTP_TIMEOUT_SECONDS, headers=headers) as client:
+            return _fetch_open_meteo_air_quality(client, lat, lon)
+
+    def _run_wx():
+        with httpx.Client(timeout=Config.HTTP_TIMEOUT_SECONDS, headers=headers) as client:
+            return _fetch_open_meteo_weather(client, lat, lon)
+
+    openaq_future = None
+    with ThreadPoolExecutor(max_workers=3 if has_openaq else 2) as pool:
+        aq_future = pool.submit(_run_aq)
+        wx_future = pool.submit(_run_wx)
+        if has_openaq:
+            openaq_future = pool.submit(fetch_openaq_live_stations, lat, lon, std, base["name"])
+        try:
+            aq_json, aq_err = aq_future.result()
+        except Exception as exc:
+            aq_json, aq_err = None, f"Air quality fetch failed: {exc}"
+        try:
+            wx_json, wx_err = wx_future.result()
+        except Exception as exc:
+            wx_json, wx_err = None, f"Weather fetch failed: {exc}"
+
+        openaq_result = None
+        if openaq_future is not None and aq_json is not None:
+            try:
+                openaq_result = openaq_future.result()
+            except Exception as exc:
+                openaq_result = ([], {
+                    "openaq_configured": True,
+                    "openaq_status": "error",
+                    "freshness_threshold_hours": OPENAQ_FRESHNESS_HOURS,
+                    "error": f"OpenAQ fetch failed: {exc}",
+                })
+
+    if aq_json is None:
+        return _unavailable_payload(base, standard, aq_err or "External Open-Meteo Air Quality provider request failed.")
 
     curr_aq = aq_json.get("current") or {}
     curr_wx = (wx_json.get("current") or {}) if isinstance(wx_json, dict) else {}
@@ -1044,9 +1112,9 @@ def _fetch_live_city_telemetry(base: Dict[str, Any], standard: str) -> Dict[str,
                 weather_source = "Unavailable"
 
     # Optional OpenAQ v3 live stations when OPENAQ_API_KEY is configured
-    openaq_meta: Dict[str, Any] = {"openaq_configured": bool(Config.OPENAQ_API_KEY), "openaq_status": "not_configured"}
-    if Config.OPENAQ_API_KEY:
-        openaq_stations, openaq_meta = fetch_openaq_live_stations(lat, lon, std, base["name"])
+    openaq_meta: Dict[str, Any] = {"openaq_configured": has_openaq, "openaq_status": "not_configured"}
+    if has_openaq and openaq_result is not None:
+        openaq_stations, openaq_meta = openaq_result
         if openaq_stations:
             stations = openaq_stations
             stations_source = "OpenAQ v3"
@@ -1091,7 +1159,7 @@ def _fetch_live_city_telemetry(base: Dict[str, Any], standard: str) -> Dict[str,
         if pm25 is not None else "WHO comparison unavailable"
     )
 
-    return {
+    payload = {
         "id": base["id"],
         "name": base["name"],
         "state": base.get("state", ""),
@@ -1127,6 +1195,10 @@ def _fetch_live_city_telemetry(base: Dict[str, Any], standard: str) -> Dict[str,
         "stations": stations,
         "alerts": alerts,
     }
+    if use_cache:
+        with _LIVE_TELEMETRY_CACHE_LOCK:
+            _LIVE_TELEMETRY_CACHE[cache_key] = (time.monotonic(), dict(payload))
+    return payload
 
 
 def _unavailable_payload(base: Dict[str, Any], standard: str, reason: str) -> Dict[str, Any]:

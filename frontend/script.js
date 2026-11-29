@@ -64,19 +64,9 @@ const AeroApp = {
   async init() {
     this.loadSavedSettings();
     const hasHttpOrigin = typeof window !== 'undefined' && window.location?.protocol?.startsWith('http');
-    let prefetchedCaps = null;
-    if (hasHttpOrigin && window.AeroDataService) {
-      prefetchedCaps = await window.AeroDataService.getCapabilities();
-      if (!this._hasSavedModePreference) {
-        if (!prefetchedCaps) {
-          this.settings.dataSourceMode = 'demo';
-          window.AeroDataService.setMode('demo');
-        } else if (prefetchedCaps.capabilities?.live_open_meteo_enabled === false) {
-          this.settings.dataSourceMode = 'flask-demo';
-          window.AeroDataService.setMode('flask-demo');
-        }
-      }
-    }
+    const capsPromise = (hasHttpOrigin && window.AeroDataService)
+      ? window.AeroDataService.getCapabilities().catch(() => null)
+      : Promise.resolve(null);
     this.currentCityId = this.settings.defaultCity || 'new-york';
     this.initTheme();
     this.updateGreeting();
@@ -101,7 +91,20 @@ const AeroApp = {
 
     this.initCommandMiniMap();
     this.initLeafletMap();
-    await this.loadCityData(this.currentCityId);
+    const [prefetchedCaps] = await Promise.all([
+      capsPromise,
+      this.loadCityData(this.currentCityId)
+    ]);
+    if (hasHttpOrigin && window.AeroDataService && !this._hasSavedModePreference) {
+      let fallbackMode = null;
+      if (!prefetchedCaps) fallbackMode = 'demo';
+      else if (prefetchedCaps.capabilities?.live_open_meteo_enabled === false) fallbackMode = 'flask-demo';
+      if (fallbackMode && this.settings.dataSourceMode !== fallbackMode) {
+        this.settings.dataSourceMode = fallbackMode;
+        window.AeroDataService.setMode(fallbackMode);
+        await this.loadCityData(this.currentCityId);
+      }
+    }
     this.renderStationsDirectory();
     this.restoreOrRenderWelcomeChat();
     this.refreshCopilotStatus(prefetchedCaps);
@@ -468,7 +471,7 @@ const AeroApp = {
     if (refreshBtn) {
       refreshBtn.addEventListener('click', async () => {
         if (refreshIcon) refreshIcon.classList.add('spin-animation');
-        await this.loadCityData(this.currentCityId);
+        await this.loadCityData(this.currentCityId, { bypassCache: true });
         if (refreshIcon) refreshIcon.classList.remove('spin-animation');
         this.showToast(`Telemetry refreshed for ${this.activeCityData?.name || this.currentCityId}.`, 'success');
       });
@@ -592,12 +595,23 @@ const AeroApp = {
     });
   },
 
-  async loadCityData(cityId) {
+  async loadCityData(cityId, options = {}) {
+    this._cityRequestSeq = (this._cityRequestSeq || 0) + 1;
+    const reqSeq = this._cityRequestSeq;
+    if (this._cityAbortController) {
+      try { this._cityAbortController.abort(); } catch (_) {}
+    }
+    this._cityAbortController = new AbortController();
+
     this.currentCityId = cityId;
     const quickSelect = document.getElementById('quickCitySelect');
     if (quickSelect && quickSelect.value !== cityId) quickSelect.value = cityId;
 
-    const data = await window.AeroDataService.getCityData(cityId, this.settings.aqiStandard);
+    const data = await window.AeroDataService.getCityData(cityId, this.settings.aqiStandard, {
+      signal: this._cityAbortController.signal,
+      bypassCache: Boolean(options.bypassCache)
+    });
+    if (reqSeq !== this._cityRequestSeq || data?._aborted) return;
     this.activeCityData = data;
 
     this.updateModeIndicators(data);
@@ -1397,7 +1411,17 @@ const AeroApp = {
     if (typeof Chart === 'undefined') return;
     Chart.defaults.font.family = "'Manrope', sans-serif";
 
-    const payload = await window.AeroDataService.getHistoryAndForecast(this.currentCityId, range, this.settings.aqiStandard);
+    this._analyticsRequestSeq = (this._analyticsRequestSeq || 0) + 1;
+    const reqSeq = this._analyticsRequestSeq;
+    if (this._analyticsAbortController) {
+      try { this._analyticsAbortController.abort(); } catch (_) {}
+    }
+    this._analyticsAbortController = new AbortController();
+
+    const payload = await window.AeroDataService.getHistoryAndForecast(this.currentCityId, range, this.settings.aqiStandard, {
+      signal: this._analyticsAbortController.signal
+    });
+    if (reqSeq !== this._analyticsRequestSeq || payload?._aborted) return;
     const dbHist = payload.database_history;
     const useDbSeries = Boolean(
       window.AeroDataService.mode === 'flask-live' &&
@@ -2201,6 +2225,13 @@ const AeroApp = {
   },
 
   async renderCityComparison() {
+    this._comparisonRequestSeq = (this._comparisonRequestSeq || 0) + 1;
+    const reqSeq = this._comparisonRequestSeq;
+    if (this._comparisonAbortController) {
+      try { this._comparisonAbortController.abort(); } catch (_) {}
+    }
+    this._comparisonAbortController = new AbortController();
+
     const id1 = document.getElementById('compareCity1')?.value || 'pune';
     const id2 = document.getElementById('compareCity2')?.value || 'mumbai';
     const id3 = document.getElementById('compareCity3')?.value || 'none';
@@ -2208,7 +2239,10 @@ const AeroApp = {
     if (id3 && id3 !== 'none') ids.push(id3);
 
     const std = this.settings.aqiStandard;
-    const cities = await Promise.all(ids.map(id => window.AeroDataService.getCityData(id, std)));
+    const cities = await Promise.all(ids.map(id => window.AeroDataService.getCityData(id, std, {
+      signal: this._comparisonAbortController.signal
+    })));
+    if (reqSeq !== this._comparisonRequestSeq || cities.some(c => c?._aborted)) return;
 
     const warnBox = document.getElementById('comparisonWarningBox');
     const modes = new Set(cities.map(c => c.data_mode));

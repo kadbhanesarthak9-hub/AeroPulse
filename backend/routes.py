@@ -70,12 +70,31 @@ def _parse_common_params():
     return city_id, standard, source, None
 
 
+_HEALTH_DB_CACHE_TTL_SECONDS = 30.0
+_HEALTH_DB_CACHE_LOCK = threading.Lock()
+_HEALTH_DB_CACHE: dict = {"ts": 0.0, "value": None}
+
+
+def _get_cached_db_health() -> dict:
+    now = time.monotonic()
+    with _HEALTH_DB_CACHE_LOCK:
+        cached = _HEALTH_DB_CACHE.get("value")
+        if cached is not None and cached.get("connected") and (now - _HEALTH_DB_CACHE["ts"]) < _HEALTH_DB_CACHE_TTL_SECONDS:
+            return cached
+    fresh = check_database_health()
+    if fresh.get("connected"):
+        with _HEALTH_DB_CACHE_LOCK:
+            _HEALTH_DB_CACHE["ts"] = time.monotonic()
+            _HEALTH_DB_CACHE["value"] = fresh
+    return fresh
+
+
 @api_bp.route("/health", methods=["GET"])
 def health():
     g_status = get_gemini_runtime_status()
     db_configured = is_database_configured()
     if db_configured:
-        db_health = check_database_health()
+        db_health = _get_cached_db_health()
         db_status = db_health.get("status", "configured_unavailable")
         db_connected = bool(db_health.get("connected"))
         db_schema_ready = bool(db_health.get("schema_ready"))

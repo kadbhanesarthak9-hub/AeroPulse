@@ -471,9 +471,17 @@ window.AeroDataService = (function () {
     // keep zero-backend demo dataset when opened offline via file://.
     mode: hasHttpOrigin ? 'flask-live' : 'demo', // 'demo' | 'flask-demo' | 'flask-live'
     flaskBaseUrl: defaultBaseUrl,
+    _cityCache: new Map(),
+    _CITY_CACHE_TTL_MS: 45000,
 
-    setMode(newMode) { this.mode = newMode; },
-    setFlaskBaseUrl(url) { this.flaskBaseUrl = (url || defaultBaseUrl).replace(/\/+$/, ''); },
+    setMode(newMode) {
+      if (this.mode !== newMode) this._cityCache.clear();
+      this.mode = newMode;
+    },
+    setFlaskBaseUrl(url) {
+      this._cityCache.clear();
+      this.flaskBaseUrl = (url || defaultBaseUrl).replace(/\/+$/, '');
+    },
 
     async getCapabilities() {
       try {
@@ -597,16 +605,36 @@ window.AeroDataService = (function () {
       };
     },
 
-    async getCityData(cityId, standard = 'epa') {
+    async getCityData(cityId, standard = 'epa', options = {}) {
       if (this.mode === 'flask-demo' || this.mode === 'flask-live') {
+        const cacheKey = `${this.mode}:${cityId}:${standard}`;
+        if (!options.bypassCache) {
+          const cached = this._cityCache.get(cacheKey);
+          if (cached && (Date.now() - cached.ts) < this._CITY_CACHE_TTL_MS) {
+            return cached.data;
+          }
+        }
         const src = this.mode === 'flask-live' ? 'live' : 'demo';
+        const timeoutSignal = AbortSignal.timeout(15000);
+        const signal = options.signal && typeof AbortSignal.any === 'function'
+          ? AbortSignal.any([options.signal, timeoutSignal])
+          : (options.signal || timeoutSignal);
         try {
           const resp = await fetch(`${this.flaskBaseUrl}/api/aqi/current?city=${encodeURIComponent(cityId)}&standard=${encodeURIComponent(standard)}&source=${src}`, {
             headers: { Accept: 'application/json' },
-            signal: AbortSignal.timeout(15000)
+            signal
           });
-          if (resp.ok) return await resp.json();
+          if (resp.ok) {
+            const payload = await resp.json();
+            if (payload && payload.data_mode !== 'unavailable') {
+              this._cityCache.set(cacheKey, { ts: Date.now(), data: payload });
+            }
+            return payload;
+          }
         } catch (err) {
+          if (options.signal?.aborted || err?.name === 'AbortError' && options.signal?.aborted) {
+            return { _aborted: true };
+          }
           if (this.mode === 'flask-live') {
             return {
               ...this.buildLocalCityTelemetry(cityId, standard),
@@ -629,15 +657,20 @@ window.AeroDataService = (function () {
       return this.buildLocalCityTelemetry(cityId, standard);
     },
 
-    async getHistoryAndForecast(cityId, range = '24h', standard = 'epa') {
+    async getHistoryAndForecast(cityId, range = '24h', standard = 'epa', options = {}) {
       if (this.mode === 'flask-demo' || this.mode === 'flask-live') {
         const src = this.mode === 'flask-live' ? 'live' : 'demo';
+        const timeoutSignal = AbortSignal.timeout(15000);
+        const signal = options.signal && typeof AbortSignal.any === 'function'
+          ? AbortSignal.any([options.signal, timeoutSignal])
+          : (options.signal || timeoutSignal);
         try {
           const resp = await fetch(`${this.flaskBaseUrl}/api/aqi/history?city=${encodeURIComponent(cityId)}&range=${encodeURIComponent(range)}&standard=${encodeURIComponent(standard)}&source=${src}`, {
-            signal: AbortSignal.timeout(15000)
+            signal
           });
           if (resp.ok) return await resp.json();
         } catch (err) {
+          if (options.signal?.aborted) return { _aborted: true };
           if (this.mode === 'flask-live') {
             return {
               city: cityId, data_mode: 'unavailable',
